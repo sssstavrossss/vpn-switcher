@@ -14,6 +14,7 @@ let busy = false;
 let epoch = 0;
 
 loadStatus();
+setInterval(loadAutofix, 30000);
 
 if (list) {
   list.addEventListener("submit", (event) => {
@@ -64,6 +65,30 @@ async function loadStatus() {
     }
   } catch (error) {
     showExit(null, "Couldn't read the exit IP.");
+  }
+}
+
+// Auto-fix works while the page is just sitting there. A new line in its
+// history can mean a new city, so the page reloads to show both.
+async function loadAutofix() {
+  const card = document.getElementById("autofix");
+  if (busy || document.hidden) {
+    return;
+  }
+  try {
+    const response = await fetch("/autofix", { headers: { Accept: "application/json" } });
+    if (response.status === 401) {
+      window.location.assign("/login");
+      return;
+    }
+    const payload = await response.json();
+    document.getElementById("autofix-status").textContent = payload.status;
+    const editing = card.querySelector("details[open]");
+    if (payload.latest !== card.dataset.latest && !editing && !busy) {
+      window.location.reload();
+    }
+  } catch (error) {
+    // The next check is 30 seconds away. Keep the last text until then.
   }
 }
 

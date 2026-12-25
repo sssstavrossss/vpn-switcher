@@ -18,7 +18,8 @@ from __future__ import annotations
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from statistics import fmean
 
 import httpx
 
@@ -42,6 +43,8 @@ class Location:
     # ISO-style code from AirVPN ("NL"). Empty when the feed omitted it.
     # Used to match an exit lookup that only returned a code.
     country_code: str = ""
+    # Average load of the city's working servers, in percent.
+    load: float | None = None
 
 
 def gluetun_city(location: str) -> str:
@@ -158,6 +161,7 @@ def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
         raise LocationError("AirVPN status response has no servers list.")
 
     found: dict[tuple[str, str], Location] = {}
+    loads: dict[tuple[str, str], list[float]] = {}
     for server in servers:
         if not isinstance(server, dict):
             continue
@@ -175,6 +179,9 @@ def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
         if not city:
             continue
         key = (country.casefold(), city.casefold())
+        load = server.get("currentload")
+        if isinstance(load, (int, float)):
+            loads.setdefault(key, []).append(load)
         if key in found:
             continue
         found[key] = Location(
@@ -185,7 +192,8 @@ def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
             country_code=country_code,
         )
 
-    return sorted(found.values(), key=lambda item: (item.country.casefold(), item.label.casefold()))
+    places = [replace(place, load=fmean(loads[key])) if key in loads else place for key, place in found.items()]
+    return sorted(places, key=lambda item: (item.country.casefold(), item.label.casefold()))
 
 
 def fetch_status(url: str, timeout: float) -> dict:

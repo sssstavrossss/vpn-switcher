@@ -60,6 +60,14 @@ class Settings:
     health_timeout: float = 120.0
     health_poll_seconds: float = 2.0
     ip_check_timeout: float = 20.0
+    # Auto-fix needs both the URL and the key. Without them the page says so.
+    qbittorrent_url: str = ""
+    qbittorrent_api_key: str = ""
+    qbittorrent_service: str = "qbittorrent"
+    state_file: str = ".vpn-switcher.json"
+    autofix_check_seconds: float = 60.0
+    autofix_stuck_seconds: float = 600.0
+    autofix_recheck_seconds: float = 300.0
     secure_cookie: bool = False
     session_max_age: int = 60 * 60 * 24 * 7
     login_max_attempts: int = 5
@@ -74,6 +82,11 @@ class Settings:
         if not path.is_absolute():
             path = self.stack_dir / path
         return path
+
+    @property
+    def state_path(self) -> Path:
+        """Where auto-fix keeps its switch, shortlist, and history."""
+        return self.stack_dir / self.state_file
 
     @property
     def recreate_services(self) -> tuple[str, ...]:
@@ -174,6 +187,16 @@ class Settings:
             health_timeout=_number("HEALTH_TIMEOUT_SECONDS", text("HEALTH_TIMEOUT_SECONDS"), 120),
             health_poll_seconds=_number("HEALTH_POLL_SECONDS", text("HEALTH_POLL_SECONDS"), 2),
             ip_check_timeout=_number("IP_CHECK_TIMEOUT_SECONDS", text("IP_CHECK_TIMEOUT_SECONDS"), 20),
+            qbittorrent_url=text("QBITTORRENT_URL"),
+            qbittorrent_api_key=text("QBITTORRENT_API_KEY"),
+            qbittorrent_service=_service_name(
+                text("QBITTORRENT_SERVICE", "qbittorrent") or "qbittorrent",
+                "QBITTORRENT_SERVICE",
+            ),
+            state_file=text("STATE_FILE", ".vpn-switcher.json") or ".vpn-switcher.json",
+            autofix_check_seconds=_number("AUTOFIX_CHECK_SECONDS", text("AUTOFIX_CHECK_SECONDS"), 60),
+            autofix_stuck_seconds=_number("AUTOFIX_STUCK_SECONDS", text("AUTOFIX_STUCK_SECONDS"), 600),
+            autofix_recheck_seconds=_number("AUTOFIX_RECHECK_SECONDS", text("AUTOFIX_RECHECK_SECONDS"), 300),
             secure_cookie=_boolean(text("SECURE_COOKIE"), default=False),
             session_max_age=_integer("SESSION_MAX_AGE_SECONDS", text("SESSION_MAX_AGE_SECONDS"), 60 * 60 * 24 * 7),
             login_max_attempts=_integer("LOGIN_MAX_ATTEMPTS", text("LOGIN_MAX_ATTEMPTS"), 5),

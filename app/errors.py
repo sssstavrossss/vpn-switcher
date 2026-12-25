@@ -36,6 +36,12 @@ class DockerError(AppError):
         self.status_code = status_code
 
 
+class QbittorrentError(AppError):
+    """qBittorrent could not be asked how its torrents are doing."""
+
+    status_code = 502
+
+
 class EnvEditError(AppError):
     """The stack .env file could not be updated safely."""
 
@@ -46,3 +52,7 @@ class LocationError(AppError):
     """AirVPN's server list could not be loaded or parsed."""
 
     status_code = 502
+
+
+class QbittorrentDownError(QbittorrentError):
+    """Nothing answered at qBittorrent's address."""

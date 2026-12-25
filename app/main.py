@@ -11,12 +11,18 @@ Routes:
 - GET  /          the location list
 - POST /switch    move the VPN
 - GET  /status    current exit IP and, when no city is saved, the auto-picked place
+- GET  /autofix   what auto-fix is doing now
+- POST /autofix   turn auto-fix on or off
+- POST /autofix/cities   save the cities it may use
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Form, Request
@@ -26,8 +32,9 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.auth import LoginLimiter, csrf_matches, new_csrf_token, verify_password
+from app.autofix import AutoFix, Event, Kind, Outcome
 from app.config import Settings
-from app.errors import AppError
+from app.errors import AppError, SwitchBusyError
 from app.ipcheck import ExitStatus, fetch_exit_info, resolve_exit
 from app.locations import LocationCache, same_place
 from app.switcher import DisplayLocation, SwitchGate, SwitchOutcome, choose_display, perform_switch, read_current
@@ -47,6 +54,10 @@ templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the app. uvicorn calls this with no arguments (`--factory`)."""
     settings = settings if settings is not None else Settings.from_env()
+    # uvicorn only sets up its own loggers. Without this, the app's info
+    # lines (switches, auto-fix steps) never reach `docker logs`.
+    logging.basicConfig(format="%(levelname)s:     %(message)s")
+    logging.getLogger("app").setLevel(logging.INFO)
     # Swagger, ReDoc, and /openapi.json are off for everyone, including a
     # signed-in browser. They only describe the routes. Without a session
     # the app serves the login page and the files under /static.
@@ -55,11 +66,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_run_autofix,
     )
     app.state.settings = settings
     app.state.cache = LocationCache(settings)
     app.state.limiter = LoginLimiter(settings.login_max_attempts, settings.login_window_seconds)
     app.state.gate = SwitchGate()
+    app.state.autofix = AutoFix(settings, app.state.gate)
 
     # The session cookie is signed with SESSION_SECRET. The server does not
     # store sessions; it can tell if the cookie was tampered with because
@@ -150,7 +163,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return _switch_response(request, outcome)
 
         gate: SwitchGate = request.app.state.gate
-        await gate.acquire()
+        try:
+            await gate.acquire()
+        except SwitchBusyError as exc:
+            outcome = SwitchOutcome(ok=False, detail=exc.message, status_code=exc.status_code)
+            return _switch_response(request, outcome)
         try:
             try:
                 outcome = await asyncio.to_thread(
@@ -171,9 +188,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         finally:
             await gate.release()
+        if outcome.env_updated:
+            request.app.state.autofix.note_manual_switch(outcome.country, outcome.city, connected=outcome.ok)
         return _switch_response(request, outcome)
 
+    @app.get("/autofix")
+    async def autofix_status(request: Request) -> JSONResponse:
+        if not _authenticated(request):
+            return JSONResponse({"ok": False, "detail": "Login required."}, status_code=401)
+        autofix: AutoFix = request.app.state.autofix
+        return JSONResponse({"ok": True, "status": autofix.status, "latest": _latest(autofix)})
+
+    @app.post("/autofix")
+    async def autofix_turn(request: Request, csrf_token: str = Form(""), on: bool = Form(False)) -> Response:
+        if not _authenticated(request):
+            return _redirect("/login")
+        if csrf_matches(_csrf(request), csrf_token):
+            request.app.state.autofix.turn(on)
+        return _redirect("/")
+
+    @app.post("/autofix/cities")
+    async def autofix_cities(
+        request: Request,
+        csrf_token: str = Form(""),
+        city: list[str] = Form([]),
+    ) -> Response:
+        if not _authenticated(request):
+            return _redirect("/login")
+        if csrf_matches(_csrf(request), csrf_token):
+            # "Latvia|Riga" from a checkbox. A city that is not in AirVPN's
+            # list is never switched to, so an odd value here does nothing.
+            pairs = [value.partition("|") for value in city]
+            request.app.state.autofix.choose_cities([(country, name) for country, _, name in pairs if country and name])
+        return _redirect("/")
+
     return app
+
+
+@asynccontextmanager
+async def _run_autofix(app: FastAPI) -> AsyncIterator[None]:
+    """Run the auto-fix checks next to the web server, and stop them with it."""
+    checks = asyncio.create_task(app.state.autofix.run())
+    yield
+    checks.cancel()
+    with suppress(asyncio.CancelledError):
+        await checks
 
 
 def _switch_response(request: Request, outcome: SwitchOutcome) -> Response:
@@ -243,6 +302,16 @@ def _index_page(
     else:
         region_label = "Locations in every region"
 
+    autofix: AutoFix = request.app.state.autofix
+    listed = [(location.country, location.city) for location in locations]
+    # A ticked city whose servers are all down is missing from the list.
+    # Keep showing it, or the next save would drop it.
+    missing = [city for city in autofix.shortlist if city not in listed]
+    picks = [
+        {"country": country, "city": city, "checked": (country, city) in autofix.shortlist}
+        for country, city in [*missing, *listed]
+    ]
+
     response = templates.TemplateResponse(
         request,
         "index.html",
@@ -255,10 +324,45 @@ def _index_page(
             "banner": banner,
             "banner_kind": banner_kind,
             "region_label": region_label,
+            "autofix": autofix,
+            "stuck_minutes": round(settings.autofix_stuck_seconds / 60),
+            "picks": picks,
+            "latest": _latest(autofix),
+            "history": [_history_line(event) for event in reversed(autofix.events[-10:])],
         },
         status_code=status_code,
     )
     return _no_store(response)
+
+
+def _latest(autofix: AutoFix) -> str:
+    """Changes when the history does, so the page knows to reload."""
+    if not autofix.events:
+        return ""
+    event = autofix.events[-1]
+    return f"{event.at}-{event.outcome}"
+
+
+_OUTCOME_TEXT = {
+    Outcome.PENDING: "Waiting to see if it helped.",
+    Outcome.FIXED: "That fixed it.",
+    Outcome.NO_HELP: "Didn't help.",
+    Outcome.VPN_FINE: "The VPN was fine. Nobody is sharing those downloads.",
+}
+
+
+def _history_line(event: Event) -> dict:
+    city = event.city[1] if event.city else ""
+    what = {
+        Kind.RESTART: "Restarted qBittorrent",
+        Kind.SWITCH: f"Switched to {city}",
+        Kind.MANUAL: f"You switched to {city}",
+    }[event.kind]
+    return {
+        "when": datetime.fromtimestamp(event.at).strftime("%-d %b %H:%M"),
+        "what": what,
+        "result": event.note or _OUTCOME_TEXT.get(event.outcome, "Failed."),
+    }
 
 
 def _status_snapshot(app: FastAPI) -> dict:

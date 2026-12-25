@@ -25,6 +25,44 @@
   <p id="banner" class="banner {{ banner_kind }}" role="status"{% if not banner %} hidden{% endif %}>{{ banner or "" }}</p>
   <noscript><p class="muted note">JavaScript is off, so choosing a location reloads the page.</p></noscript>
 
+  <section id="autofix" class="card" data-latest="{{ latest }}">
+    <form class="card-head" method="post" action="/autofix">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div>
+        <p class="eyebrow">Auto-fix</p>
+        <p id="autofix-status" role="status">{{ autofix.status }}</p>
+      </div>
+      {% if autofix.available %}
+      <button type="submit" name="on" value="{{ 'false' if autofix.enabled else 'true' }}" class="{{ 'quiet' if autofix.enabled else 'primary' }}">{{ "Turn off" if autofix.enabled else "Turn on" }}</button>
+      {% endif %}
+    </form>
+    {% if autofix.available %}
+    <p class="muted small">When downloads can't reach anyone for {{ stuck_minutes }} minutes, it restarts qBittorrent. If that doesn't help, it moves to the least busy city you ticked.</p>
+    {% if groups %}
+    <details>
+      <summary>Cities it may use ({{ autofix.shortlist | length }})</summary>
+      <form method="post" action="/autofix/cities">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% for pick in picks %}
+        <label class="pick"><input type="checkbox" name="city" value="{{ pick.country }}|{{ pick.city }}"{% if pick.checked %} checked{% endif %}> {{ pick.city }}, {{ pick.country }}</label>
+        {% endfor %}
+        <button type="submit" class="primary">Save cities</button>
+      </form>
+    </details>
+    {% endif %}
+    {% endif %}
+    {% if history %}
+    <details>
+      <summary>History</summary>
+      <ul class="history">
+        {% for line in history %}
+        <li><span class="muted">{{ line.when }}</span> {{ line.what }}. {{ line.result }}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </section>
+
   <main id="locations">
     <p class="eyebrow">{{ region_label }}</p>
     {% if not groups %}
