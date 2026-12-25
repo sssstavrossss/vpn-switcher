@@ -267,8 +267,8 @@ def test_restart_first_then_the_least_busy_city(tmp_path: Path, qbit: FakeQbitto
 def test_it_never_picks_a_city_gluetun_does_not_know(
     tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    known = {("netherlands", "amsterdam"), ("germany", "frankfurt")}
-    monkeypatch.setattr("app.locations.gluetun_cities", lambda settings: known)
+    known = {("netherlands", "amsterdam"): {"192.0.2.1"}, ("germany", "frankfurt"): {"192.0.2.2"}}
+    monkeypatch.setattr("app.locations.gluetun_servers", lambda settings: known)
     autofix = _autofix(tmp_path, qbit, [FRANKFURT, RIGA])
     qbit.clog()
     world.run(autofix, 16)

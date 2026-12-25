@@ -25,7 +25,7 @@ from statistics import fmean
 import httpx
 
 from app.config import Settings
-from app.dockerctl import gluetun_cities
+from app.dockerctl import gluetun_servers
 from app.errors import DockerError, LocationError
 
 log = logging.getLogger(__name__)
@@ -201,23 +201,41 @@ def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
 
 
 def load_locations(settings: Settings) -> list[Location]:
-    """The cities to offer: AirVPN says they work, and Gluetun knows them.
+    """The cities to offer: AirVPN says they work, and Gluetun can connect.
 
-    AirVPN opens cities after Gluetun's image was built. Gluetun refuses to
-    start with a city it does not know, which leaves the VPN down.
+    AirVPN opens cities and replaces servers after Gluetun's image was built.
+    Gluetun refuses to start with a city it does not know, and it cannot
+    connect to servers that are gone. Both leave the VPN down.
     """
     payload = fetch_status(settings.airvpn_status_url, settings.location_fetch_timeout)
     locations = parse_locations(payload, settings.regions)
     try:
-        known = gluetun_cities(settings)
+        known = gluetun_servers(settings)
     except DockerError as exc:
         log.warning("Offering every AirVPN city, because Gluetun's list could not be read: %s", exc.message)
         return locations
-    offered = [place for place in locations if (place.country.casefold(), place.city.casefold()) in known]
-    unknown = [place.label for place in locations if place not in offered]
-    if unknown:
-        log.info("Not offered, because this Gluetun does not know them: %s", ", ".join(unknown))
+    in_service = _addresses(payload)
+    offered = []
+    for place in locations:
+        addresses = known.get((place.country.casefold(), place.city.casefold()), set())
+        # Without addresses in AirVPN's answer, knowing the city has to do.
+        if addresses & in_service or (addresses and not in_service):
+            offered.append(place)
+    left_out = [place.label for place in locations if place not in offered]
+    if left_out:
+        log.info("Not offered, because this Gluetun has no server there that still exists: %s", ", ".join(left_out))
     return offered
+
+
+def _addresses(payload: dict) -> set[str]:
+    """The entry addresses of every working server. AirVPN calls them ip_v4_in1, ip_v4_in2, and so on."""
+    return {
+        str(value)
+        for server in payload["servers"]
+        if isinstance(server, dict) and str(server.get("health", "")).casefold() == "ok"
+        for key, value in server.items()
+        if key.startswith(("ip_v4_in", "ip_v6_in")) and value
+    }
 
 
 def fetch_status(url: str, timeout: float) -> dict:
