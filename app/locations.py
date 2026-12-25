@@ -15,6 +15,7 @@ transformation below is the one in Gluetun's AirVPN updater:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import unicodedata
@@ -24,7 +25,10 @@ from statistics import fmean
 import httpx
 
 from app.config import Settings
-from app.errors import LocationError
+from app.dockerctl import gluetun_cities
+from app.errors import DockerError, LocationError
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,26 @@ def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
     return sorted(places, key=lambda item: (item.country.casefold(), item.label.casefold()))
 
 
+def load_locations(settings: Settings) -> list[Location]:
+    """The cities to offer: AirVPN says they work, and Gluetun knows them.
+
+    AirVPN opens cities after Gluetun's image was built. Gluetun refuses to
+    start with a city it does not know, which leaves the VPN down.
+    """
+    payload = fetch_status(settings.airvpn_status_url, settings.location_fetch_timeout)
+    locations = parse_locations(payload, settings.regions)
+    try:
+        known = gluetun_cities(settings)
+    except DockerError as exc:
+        log.warning("Offering every AirVPN city, because Gluetun's list could not be read: %s", exc.message)
+        return locations
+    offered = [place for place in locations if (place.country.casefold(), place.city.casefold()) in known]
+    unknown = [place.label for place in locations if place not in offered]
+    if unknown:
+        log.info("Not offered, because this Gluetun does not know them: %s", ", ".join(unknown))
+    return offered
+
+
 def fetch_status(url: str, timeout: float) -> dict:
     """GET the status URL. trust_env is off so HTTP_PROXY cannot redirect this call."""
     headers = {"Accept": "application/json", "User-Agent": "vpn-switcher"}
@@ -239,11 +263,7 @@ class LocationCache:
             if self._locations is not None and now < self._retry_not_before:
                 return list(self._locations)
             try:
-                payload = fetch_status(
-                    self._settings.airvpn_status_url,
-                    self._settings.location_fetch_timeout,
-                )
-                locations = parse_locations(payload, self._settings.regions)
+                locations = load_locations(self._settings)
             except LocationError:
                 if self._locations is not None:
                     self._retry_not_before = now + 30

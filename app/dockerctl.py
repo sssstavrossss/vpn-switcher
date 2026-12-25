@@ -17,6 +17,7 @@ Access to that socket is full control of every container on the host.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -99,6 +100,27 @@ def inspect_env(container: str) -> dict[str, str]:
         key, value = line.split("=", 1)
         env[key] = value
     return env
+
+
+def gluetun_cities(settings: Settings) -> set[tuple[str, str]]:
+    """Every (country, city) in Gluetun's own AirVPN list, in lower case.
+
+    The list ships with Gluetun's image. Printing it does not touch the
+    running tunnel.
+    """
+    completed = run_command(
+        ["docker", "exec", resolve_container(settings)]
+        + ["/gluetun-entrypoint", "format-servers", "-airvpn", "-format", "json"],
+        cwd=None,
+        timeout=_INSPECT_TIMEOUT,
+    )
+    try:
+        cities = {(item["country"].casefold(), item["city"].casefold()) for item in json.loads(completed.stdout)}
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise DockerError("Gluetun printed a server list this app cannot read.") from exc
+    if not cities:
+        raise DockerError("Gluetun printed an empty server list.")
+    return cities
 
 
 def inspect_health(container: str) -> tuple[str, str]:

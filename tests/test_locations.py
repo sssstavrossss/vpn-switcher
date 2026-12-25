@@ -1,11 +1,14 @@
 """Tests for turning AirVPN's status document into a sorted city list."""
 
+import json
+import subprocess
 from dataclasses import replace
 
 import pytest
 
 from app.config import Settings
-from app.errors import LocationError
+from app.dockerctl import gluetun_cities
+from app.errors import DockerError, LocationError
 from app.locations import Location, LocationCache, gluetun_city, match_observed, parse_locations
 
 SAMPLE = {
@@ -144,6 +147,36 @@ def test_observed_exit_matches_a_list_row() -> None:
 def test_missing_servers_list_is_an_error() -> None:
     with pytest.raises(LocationError):
         parse_locations({"nope": []}, frozenset())
+
+
+def test_a_city_gluetun_does_not_know_is_not_offered(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: SAMPLE)
+    assert [item.city for item in LocationCache(_settings(tmp_path)).get()] == ["Frankfurt", "Alblasserdam"]
+
+    known = {("netherlands", "alblasserdam"), ("united states", "phoenix arizona")}
+    monkeypatch.setattr("app.locations.gluetun_cities", lambda settings: known)
+    assert [item.city for item in LocationCache(_settings(tmp_path)).get()] == ["Alblasserdam"]
+    everywhere = replace(_settings(tmp_path), regions=frozenset())
+    assert [item.label for item in LocationCache(everywhere).get()] == ["Alblasserdam", "Phoenix, Arizona"]
+
+
+def test_gluetun_cities_reads_the_running_container(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    printed = json.dumps([{"vpn": "wireguard", "country": "Latvia", "city": "Riga", "ips": ["192.0.2.1"]}] * 2)
+    commands = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, printed, "")
+
+    monkeypatch.setattr("app.dockerctl.subprocess.run", fake_run)
+    settings = replace(_settings(tmp_path), vpn_container="gluetun")
+    assert gluetun_cities(settings) == {("latvia", "riga")}
+    assert commands[0][:4] == ["docker", "exec", "gluetun", "/gluetun-entrypoint"]
+
+    for unreadable in ("", "[]", "| Region | Country |", '{"servers": 1}', '[{"country": "Latvia"}]'):
+        printed = unreadable
+        with pytest.raises(DockerError):
+            gluetun_cities(settings)
 
 
 def test_cache_calls_the_api_once_until_it_expires(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

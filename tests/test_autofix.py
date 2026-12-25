@@ -112,7 +112,7 @@ class World:
         self.recovered = False
         self.qbit: FakeQbittorrent | None = None
         monkeypatch.setattr("app.autofix.time.time", lambda: self.now)
-        monkeypatch.setattr("app.autofix.fetch_status", lambda url, timeout: SERVERS)
+        monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: SERVERS)
         monkeypatch.setattr("app.autofix.read_current", lambda settings: CurrentLocation(*self.city))
         monkeypatch.setattr("app.autofix.restart_service", lambda settings, service: self.did.append(service))
         monkeypatch.setattr("app.autofix.vpn_is_healthy", lambda settings: self.recovered)
@@ -264,6 +264,17 @@ def test_restart_first_then_the_least_busy_city(tmp_path: Path, qbit: FakeQbitto
     assert autofix.status == "Healthy. Connected to 3 peers."
 
 
+def test_it_never_picks_a_city_gluetun_does_not_know(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = {("netherlands", "amsterdam"), ("germany", "frankfurt")}
+    monkeypatch.setattr("app.locations.gluetun_cities", lambda settings: known)
+    autofix = _autofix(tmp_path, qbit, [FRANKFURT, RIGA])
+    qbit.clog()
+    world.run(autofix, 16)
+    assert world.did == ["qbittorrent", FRANKFURT]
+
+
 def test_no_switch_when_the_restart_was_enough(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
     autofix = _autofix(tmp_path, qbit, [RIGA])
     qbit.clog()
@@ -403,7 +414,7 @@ def test_it_stops_after_three_switches(
     servers = [
         {"country_name": country, "location": city, "continent": "Europe", "health": "ok"} for country, city in cities
     ]
-    monkeypatch.setattr("app.autofix.fetch_status", lambda url, timeout: {"servers": servers})
+    monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: {"servers": servers})
     autofix = _autofix(tmp_path, qbit, cities, check_minutes=5)
     qbit.clog()
     # Long enough to pass the six-hour window twice.
@@ -482,7 +493,7 @@ def test_turning_it_off_cancels_a_fix_that_is_about_to_start(
             autofix.turn(True)
         return SERVERS
 
-    monkeypatch.setattr("app.autofix.fetch_status", slow_list)
+    monkeypatch.setattr("app.locations.fetch_status", slow_list)
     qbit.clog()
     world.run(autofix, 30)
     assert world.did == []
@@ -494,7 +505,7 @@ def test_nothing_is_touched_when_the_home_connection_is_down(
     def offline(url: str, timeout: float) -> dict:
         raise LocationError("no route")
 
-    monkeypatch.setattr("app.autofix.fetch_status", offline)
+    monkeypatch.setattr("app.locations.fetch_status", offline)
     autofix = _autofix(tmp_path, qbit, [RIGA])
     qbit.clog()
     world.run(autofix, 60)
