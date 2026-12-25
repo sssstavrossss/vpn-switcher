@@ -39,7 +39,7 @@ from pathlib import Path
 from app.config import Settings
 from app.dockerctl import recreate_dependents, restart_service, vpn_is_healthy
 from app.errors import AppError, LocationError, QbittorrentDownError, QbittorrentError, SwitchBusyError
-from app.locations import Location, fetch_status, parse_locations, same_place
+from app.locations import Location, load_locations, same_place
 from app.qbittorrent import Health, Reading, ask_trackers_again, reached_anyone, read_torrents
 from app.switcher import SwitchGate, apply_location, read_current
 
@@ -342,7 +342,7 @@ class AutoFix:
                 return
             # The list comes from outside the tunnel. If it cannot be read,
             # the home connection is the likely problem, and neither fix helps.
-            locations = await asyncio.to_thread(_fresh_locations, self._settings)
+            locations = await asyncio.to_thread(load_locations, self._settings)
             if self._on_since != on_since:
                 return
             if action is Action.RESTART:
@@ -401,7 +401,7 @@ class AutoFix:
         except SwitchBusyError:
             return
         try:
-            await asyncio.to_thread(_fresh_locations, self._settings)
+            await asyncio.to_thread(load_locations, self._settings)
             if self.enabled:
                 self._status = f"{down} Trying {_place(before)} again…"
                 await self._try_return(before, recovered=await self._vpn_recovered())
@@ -483,11 +483,6 @@ class AutoFix:
             "clogged_since": self._clogged_since,
         }
         _write_json(self._settings.state_path, state)
-
-
-def _fresh_locations(settings: Settings) -> list[Location]:
-    payload = fetch_status(settings.airvpn_status_url, settings.location_fetch_timeout)
-    return parse_locations(payload, settings.regions)
 
 
 def _is_one_of(place: Location, cities: list[City]) -> bool:

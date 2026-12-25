@@ -16,6 +16,8 @@ Picking a city writes that country and city into the VPN stack's `.env` file and
 6. It waits until Gluetun reports healthy.
 7. It asks a public IP service through Gluetun's HTTP proxy and shows the result. If that lookup fails, the switch still stands; the page says why the lookup failed.
 
+The page leaves out cities that AirVPN lists but this Gluetun does not know, because Gluetun will not start with one of those. Its list ships with its image, so a newer image can add them.
+
 Only one switch runs at a time. Compose, the health wait, and the IP lookup each have a timeout, and the page shows which one ran out.
 
 ## Auto-fix
@@ -200,7 +202,7 @@ The layout is the whole design. There is no framework beyond FastAPI, and no dat
 | `app/auth.py` | bcrypt check, CSRF comparison, login rate limit. No HTTP types, so the CLI and the tests call it directly. |
 | `app/hash_password.py` | `python -m app.hash_password`. |
 | `app/envfile.py` | Read and atomically update the stack `.env`. |
-| `app/locations.py` | Fetch, filter, and cache AirVPN's status list. |
+| `app/locations.py` | Fetch AirVPN's status list, keep the cities Gluetun knows, and cache it. |
 | `app/dockerctl.py` | The `docker compose` command, health wait, and container env. |
 | `app/ipcheck.py` | Exit IP lookup, and the connected city from Gluetun's control server when no city is saved. |
 | `app/switcher.py` | One switch, start to finish, and the one-at-a-time lock. |
