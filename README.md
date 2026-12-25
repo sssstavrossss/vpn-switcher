@@ -18,6 +18,35 @@ Picking a city writes that country and city into the VPN stack's `.env` file and
 
 Only one switch runs at a time. Compose, the health wait, and the IP lookup each have a timeout, and the page shows which one ran out.
 
+## Auto-fix
+
+A tunnel can be up and still carry no torrent traffic. Gluetun does not notice, because its healthcheck only tries a few large sites. Auto-fix asks qBittorrent instead. It is off until someone turns it on from the page.
+
+Once a minute it checks for a clog. All three of these have to be true:
+
+- at least one download wants data (queued and stopped ones don't count),
+- no torrent has a connected peer,
+- no tracker answers. A dead torrent has no peers either, but its trackers still reply.
+
+When that lasts 10 minutes:
+
+1. It restarts qBittorrent. The tunnel stays up. This step is skipped if a restart fixed a clog less than an hour ago.
+2. Five minutes later it looks again. If any DHT node or tracker has answered since the restart, the tunnel works and nobody is sharing those downloads. It then leaves the VPN alone and ignores those downloads until they find a peer.
+3. If nothing has answered, it switches to the least busy city on the shortlist, leaving out the current city and any it used in the last 6 hours. A city that does not connect is undone, and the VPN goes back to the one before it. If that fails too, it retries every 5 minutes until the VPN is back.
+4. After 3 switches in one clog it stops, and starts again when torrents recover, someone picks a city, or someone turns it off and on. Left alone, it never makes more than 3 switches in 6 hours.
+
+A clog can take longer than 10 minutes to show. A tracker keeps its last status until the next announce, and each tracker sets how soon that may be. Auto-fix asks for a new one every 10 minutes while downloads have no peers.
+
+Time when the computer was asleep or qBittorrent could not be reached does not count as clogged. Auto-fix also does nothing while AirVPN's website is unreachable, because then the home connection is the likely problem. A city switch also interrupts everything else that uses the tunnel, such as a Tailscale exit node. The page keeps a history of what it tried and whether it helped.
+
+To set it up, use qBittorrent 5.2 or newer:
+
+1. In qBittorrent, open Options, WebUI, and create an API key.
+2. Set `QBITTORRENT_URL` (for example `http://gluetun:8080`, since qBittorrent uses Gluetun's network) and `QBITTORRENT_API_KEY` on this container.
+3. On the page, tick the cities it may use, save, and turn it on.
+
+The on/off state, shortlist, history, and ignored downloads are kept in `.vpn-switcher.json` in the stack directory. The API key is not written there.
+
 ## Change this in the VPN stack
 
 Gluetun reads `SERVER_COUNTRIES` and `SERVER_CITIES`. This app does not edit the compose file. It edits the stack's `.env`, so the compose file has to pass those values through:
@@ -130,6 +159,14 @@ Run a single process. The command in the image does. A second worker would not s
 | `HEALTH_TIMEOUT_SECONDS` | `120` | How long to wait for Gluetun to become healthy. |
 | `HEALTH_POLL_SECONDS` | `2` | Pause between health checks. |
 | `IP_CHECK_TIMEOUT_SECONDS` | `20` | Ceiling for the exit-IP lookup, including retries. |
+| `QBITTORRENT_URL` | empty | qBittorrent's WebUI address, for [auto-fix](#auto-fix). |
+| `QBITTORRENT_API_KEY` | empty | qBittorrent WebUI API key. Auto-fix is unavailable without it. |
+| `QBITTORRENT_SERVICE` | `qbittorrent` | Compose service that auto-fix restarts. |
+| `STATE_FILE` | `.vpn-switcher.json` | Auto-fix's saved state, relative to `STACK_DIR`. |
+| `AUTOFIX_CHECK_SECONDS` | `60` | Pause between checks. |
+| `AUTOFIX_STUCK_SECONDS` | `600` | How long a clog has to last before the first fix. |
+| `AUTOFIX_RECHECK_SECONDS` | `300` | How long each fix gets to work before the next one. |
+| `TZ` | `UTC` | Time zone for the times in auto-fix's history. |
 | `SECURE_COOKIE` | `false` | Set `true` when the app is served over HTTPS. |
 | `SESSION_MAX_AGE_SECONDS` | `604800` | Session cookie lifetime (7 days). |
 | `LOGIN_MAX_ATTEMPTS` | `5` | Failed logins allowed per client address. |
@@ -167,6 +204,8 @@ The layout is the whole design. There is no framework beyond FastAPI, and no dat
 | `app/dockerctl.py` | The `docker compose` command, health wait, and container env. |
 | `app/ipcheck.py` | Exit IP lookup, and the connected city from Gluetun's control server when no city is saved. |
 | `app/switcher.py` | One switch, start to finish, and the one-at-a-time lock. |
+| `app/qbittorrent.py` | Asks qBittorrent about peers and trackers, and decides if that is a clog. |
+| `app/autofix.py` | The auto-fix rules, the loop that applies them, and its saved state. |
 | `app/templates/` | Jinja HTML. One login page, one location page. |
 | `app/static/app.js` | Stays on the page and shows "Switching…". The forms work without it. |
 | `app/static/style.css` | Mobile layout. |

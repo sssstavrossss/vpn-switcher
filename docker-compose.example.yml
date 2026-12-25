@@ -21,6 +21,8 @@ services:
       - .env
     environment:
       STACK_DIR: /path/to/vpn-stack
+      # Your time zone, for the times in auto-fix's history.
+      TZ: Etc/UTC
       VPN_SERVICE: gluetun
       DEPENDENT_SERVICES: qbittorrent
       # Reach Gluetun's published HTTP proxy via the host. Optional.

@@ -152,6 +152,48 @@ button.text {
 .banner.error { background: var(--error); color: var(--error-text); }
 .banner.info { background: var(--info); color: var(--info-text); }
 
+.card {
+  margin: 0 0 1.25rem;
+  padding: 0.85rem 0.9rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+
+.card p { margin: 0; }
+.card .small { margin-top: 0.5rem; font-size: 0.85rem; }
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.card button { flex: 0 0 auto; min-height: 44px; padding: 0.5rem 0.9rem; border-radius: 10px; }
+
+button.quiet {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+}
+
+.card details { margin-top: 0.6rem; }
+.card summary { padding: 0.35rem 0; cursor: pointer; }
+
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+}
+
+.pick input { width: 1.15rem; height: 1.15rem; accent-color: var(--accent); }
+
+.history { margin: 0; padding: 0; list-style: none; font-size: 0.9rem; }
+.history li { padding: 0.3rem 0; }
+
 .loc-form { margin: 0; }
 
 /* Sibling city rows were touching: the form's own margin is 0 so the

@@ -56,6 +56,12 @@ def recreate(settings: Settings) -> None:
     run_command(command, cwd=settings.stack_dir, timeout=settings.compose_timeout)
 
 
+def restart_service(settings: Settings, service: str) -> None:
+    """Restart one service in place. It keeps the VPN container's network."""
+    command = compose_base(settings) + ["restart", "--no-deps", service]
+    run_command(command, cwd=settings.stack_dir, timeout=settings.compose_timeout)
+
+
 def resolve_container(settings: Settings) -> str:
     """Container name from VPN_CONTAINER, or the id compose reports for the service."""
     if settings.vpn_container:

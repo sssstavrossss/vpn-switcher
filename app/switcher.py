@@ -256,15 +256,8 @@ def perform_switch(
             detail="Already on this location.",
         )
 
-    update_env_file(
-        settings.env_path,
-        {settings.country_env: match.country, settings.city_env: match.city},
-    )
-    log.info("Set %s to %s, %s", settings.city_env, match.city, match.country)
-
     try:
-        recreate(settings)
-        wait_until_healthy(settings)
+        apply_location(settings, match.country, match.city)
     except DockerError as exc:
         log.warning("Recreate failed after the env file was updated: %s", exc.message)
         return SwitchOutcome(
@@ -292,6 +285,17 @@ def perform_switch(
         detail=exit_status.error,
         env_updated=True,
     )
+
+
+def apply_location(settings: Settings, country: str, city: str) -> None:
+    """Save a location, recreate the containers, and wait for the tunnel.
+
+    Empty strings clear the choice, and Gluetun picks a server itself.
+    """
+    update_env_file(settings.env_path, {settings.country_env: country, settings.city_env: city})
+    log.info("Set %s to %s, %s", settings.city_env, city, country)
+    recreate(settings)
+    wait_until_healthy(settings)
 
 
 def _validate_location_text(country: str, city: str) -> None:
