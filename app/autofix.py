@@ -37,7 +37,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from app.config import Settings
-from app.dockerctl import restart_service
+from app.dockerctl import recreate_dependents, restart_service, vpn_is_healthy
 from app.errors import AppError, LocationError, QbittorrentDownError, QbittorrentError, SwitchBusyError
 from app.locations import Location, fetch_status, parse_locations, same_place
 from app.qbittorrent import Health, Reading, ask_trackers_again, reached_anyone, read_torrents
@@ -45,11 +45,13 @@ from app.switcher import SwitchGate, apply_location, read_current
 
 log = logging.getLogger(__name__)
 
-# If a restart helped for less than this, the next fix is a new city.
-RESTART_COOLDOWN = 60 * 60
+# A download with a seed that comes and goes looks clogged again and again.
+RESTART_EVERY = 60 * 60
 SWITCH_WINDOW = 6 * 60 * 60
 MAX_SWITCHES = 3
 ASK_TRACKERS_EVERY = 10 * 60
+# One stray answer is enough to call a tunnel fine, so that verdict expires.
+IGNORE_FOR = 6 * 60 * 60
 # This many checks missed in a row means the computer was asleep.
 _ASLEEP_AFTER_CHECKS = 3
 _HISTORY_LENGTH = 50
@@ -79,6 +81,7 @@ class Event:
     at: float
     kind: Kind
     city: City | None = None
+    left: City | None = None
     outcome: Outcome = Outcome.PENDING
     note: str = ""
 
@@ -100,19 +103,24 @@ class Decision:
 def decide(
     settings: Settings, clogged_since: float, watching_since: float, events: list[Event], now: float
 ) -> Decision:
-    """What to do about a clog that is still there at `now`."""
-    ready_at = max(clogged_since + settings.autofix_stuck_seconds, settled_at(settings, watching_since, events))
+    """What to do about a clog that is still there at `now`.
+
+    Everything after RESTART is only returned once qBittorrent has been
+    started again during this clog, so `reached_anyone` can be trusted.
+    """
+    tried = [event for event in events if event.at >= clogged_since]
+    if not any(_started_qbittorrent(event) for event in tried):
+        ready_at = max(clogged_since, watching_since) + settings.autofix_stuck_seconds
+        restarts = [event.at for event in events if event.kind is Kind.RESTART]
+        if restarts:
+            ready_at = max(ready_at, restarts[-1] + RESTART_EVERY)
+        return Decision(Action.WAIT, ready_at) if now < ready_at else Decision(Action.RESTART)
+
+    ready_at = settled_at(settings, watching_since, events)
     if now < ready_at:
         return Decision(Action.WAIT, ready_at)
-
-    tried = [event for event in events if event.at >= clogged_since]
     if sum(event.kind is Kind.SWITCH for event in tried) >= MAX_SWITCHES:
         return Decision(Action.STOP)
-
-    restarted = any(event.kind is Kind.RESTART for event in tried)
-    if not restarted and not _restart_wore_off(events, now):
-        return Decision(Action.RESTART)
-
     switches = _recent_switches(events, now)
     if len(switches) >= MAX_SWITCHES:
         return Decision(Action.PAUSE, switches[-MAX_SWITCHES].at + SWITCH_WINDOW)
@@ -129,15 +137,17 @@ def settled_at(settings: Settings, watching_since: float, events: list[Event]) -
 
 
 def untried_cities(shortlist: list[City], current: City, events: list[Event], now: float) -> list[City]:
-    skip = [current, *(event.city for event in _recent_switches(events, now) if event.city)]
+    recent = _recent_switches(events, now)
+    skip = [current, *(city for event in recent for city in (event.city, event.left) if city)]
     return [city for city in shortlist if not any(same_place(*city, *other) for other in skip)]
 
 
-def _restart_wore_off(events: list[Event], now: float) -> bool:
-    return any(
-        event.kind is Kind.RESTART and event.outcome is Outcome.FIXED and now - event.at < RESTART_COOLDOWN
-        for event in events
-    )
+def _started_qbittorrent(event: Event) -> bool:
+    """A city switch recreates it too, also when it had to go back.
+
+    So does a switch by hand, but that one gets the full time to work.
+    """
+    return event.kind is Kind.SWITCH or (event.kind is Kind.RESTART and event.outcome is not Outcome.FAILED)
 
 
 def _recent_switches(events: list[Event], now: float) -> list[Event]:
@@ -151,12 +161,12 @@ class AutoFix:
         self.shortlist: list[City] = []
         self.events: list[Event] = []
         self._on_since: float | None = None
-        # Downloads that found nobody although the tunnel worked.
-        self._unshared: frozenset[str] = frozenset()
+        # Downloads that found nobody although the tunnel worked, and when.
+        self._unshared: dict[str, float] = {}
         # The city to go back to. Set during a switch, and for as long as the
         # VPN stays down after one that failed.
         self._return_to: City | None = None
-        self._return_tried_at = 0.0
+        self._return_tried_at = time.time()
         self._clogged_since: float | None = None
         self._watching_since: float | None = None
         self._checked_at = 0.0
@@ -179,8 +189,9 @@ class AutoFix:
         return self._status if self.enabled else "Off"
 
     def turn(self, on: bool) -> None:
-        """Turning it on starts over: earlier switches no longer count."""
+        """Turning it on starts over: nothing it did or learned before counts."""
         self._on_since = time.time() if on and self.available else None
+        self._unshared = {}
         self._clogged_since = None
         self._watching_since = None
         self._status = "Checking…"
@@ -197,7 +208,7 @@ class AutoFix:
         if self._clogged_since is not None:
             self._clogged_since = None
             outcome = Outcome.PENDING if connected else Outcome.FAILED
-            self._record(Event(time.time(), Kind.MANUAL, (country, city), outcome))
+            self._record(Event(time.time(), Kind.MANUAL, (country, city), outcome=outcome))
         self._save()
 
     async def run(self) -> None:
@@ -214,8 +225,7 @@ class AutoFix:
     async def tick(self) -> None:
         now = time.time()
         if now - self._checked_at > _ASLEEP_AFTER_CHECKS * self._settings.autofix_check_seconds:
-            # The hours a laptop spent asleep are not hours of being clogged.
-            self._clogged_since = None
+            # Peers and trackers need time after a laptop wakes up.
             self._watching_since = None
         try:
             if self.enabled and self.available and not self._gate.busy:
@@ -224,11 +234,19 @@ class AutoFix:
             self._checked_at = time.time()
 
     async def _check(self, now: float) -> None:
+        on_since = self._on_since
         try:
             reading = await asyncio.to_thread(read_torrents, self._settings)
-            self._unshared -= reading.connected
-            unshared = reading.waiting & self._unshared
-            reading = replace(reading, waiting=reading.waiting - self._unshared)
+            still_unshared = {
+                torrent: at
+                for torrent, at in self._unshared.items()
+                if torrent not in reading.connected and now - at < IGNORE_FOR
+            }
+            if still_unshared != self._unshared:
+                self._unshared = still_unshared
+                self._save()
+            unshared = reading.waiting & still_unshared.keys()
+            reading = replace(reading, waiting=reading.waiting - unshared)
             if reading.lonely and now - self._asked_trackers_at >= ASK_TRACKERS_EVERY:
                 await asyncio.to_thread(ask_trackers_again, self._settings, reading.waiting)
                 self._asked_trackers_at = now
@@ -238,7 +256,7 @@ class AutoFix:
             if isinstance(exc, QbittorrentDownError) and self._return_to is not None:
                 await self._retry_return(self._return_to)
             return
-        if not self.enabled or self._gate.busy:
+        if self._on_since != on_since or self._gate.busy:
             return
 
         if self._watching_since is None:
@@ -248,18 +266,19 @@ class AutoFix:
             self._save()
 
         if reading.health is Health.HEALTHY:
-            self._clogged_since = None
+            self._end_clog()
             self._status = _calm_status(reading, unshared)
             self._settle(Outcome.FIXED)
             return
         if reading.health is Health.IDLE:
             if now >= settled_at(self._settings, self._watching_since, self._current_events()):
-                self._clogged_since = None
+                self._end_clog()
             self._status = _calm_status(reading, unshared)
             return
 
         if self._clogged_since is None:
             self._clogged_since = now
+            self._save()
             log.info("No peers and no tracker answers for %d waiting downloads", len(reading.waiting))
         await self._fix(reading, self._clogged_since, self._watching_since, now)
 
@@ -268,7 +287,7 @@ class AutoFix:
         events = self._current_events()
         decision = decide(self._settings, clogged_since, watching_since, events, now)
 
-        if decision.action is not Action.WAIT and _started_fresh(events, clogged_since):
+        if decision.action in {Action.SWITCH, Action.PAUSE, Action.STOP}:
             try:
                 tunnel_works = await asyncio.to_thread(reached_anyone, self._settings)
             except QbittorrentError as exc:
@@ -294,9 +313,14 @@ class AutoFix:
             case Action.RESTART | Action.SWITCH:
                 await self._act(decision.action, clogged)
 
+    def _end_clog(self) -> None:
+        if self._clogged_since is not None:
+            self._clogged_since = None
+            self._save()
+
     def _excuse(self, reading: Reading) -> None:
         """The tunnel works, so these downloads are waiting for someone to share them."""
-        self._unshared |= reading.waiting
+        self._unshared |= dict.fromkeys(reading.waiting, time.time())
         self._clogged_since = None
         self._status = _calm_status(reading, reading.waiting)
         switched = self.events[-1].kind is Kind.SWITCH
@@ -308,6 +332,7 @@ class AutoFix:
             await self._gate.acquire()
         except SwitchBusyError:
             return
+        on_since = self._on_since
         try:
             before = await asyncio.to_thread(read_current, self._settings)
             current = (before.country, before.city)
@@ -318,7 +343,7 @@ class AutoFix:
             # The list comes from outside the tunnel. If it cannot be read,
             # the home connection is the likely problem, and neither fix helps.
             locations = await asyncio.to_thread(_fresh_locations, self._settings)
-            if not self.enabled:
+            if self._on_since != on_since:
                 return
             if action is Action.RESTART:
                 await self._restart()
@@ -359,10 +384,10 @@ class AutoFix:
                 note = f"It did not connect. Went back to {_place(before)}."
             else:
                 note = f"It did not connect, and neither did {_place(before)} afterwards."
-            self._record(Event(time.time(), Kind.SWITCH, city, Outcome.FAILED, note))
+            self._record(Event(time.time(), Kind.SWITCH, city, before, Outcome.FAILED, note))
         else:
             self._return_to = None
-            self._record(Event(time.time(), Kind.SWITCH, city))
+            self._record(Event(time.time(), Kind.SWITCH, city, before))
 
     async def _retry_return(self, before: City) -> None:
         """The VPN is still down after a failed switch. Nothing works until it is back."""
@@ -379,15 +404,25 @@ class AutoFix:
             await asyncio.to_thread(_fresh_locations, self._settings)
             if self.enabled:
                 self._status = f"{down} Trying {_place(before)} again…"
-                await self._try_return(before)
+                await self._try_return(before, recovered=await self._vpn_recovered())
         except LocationError:
             self._status = f"{down} AirVPN's website can't be reached either, so it is waiting."
         finally:
             await self._gate.release()
 
-    async def _try_return(self, before: City) -> bool:
+    async def _vpn_recovered(self) -> bool:
+        """Gluetun keeps reconnecting by itself. Do not recreate one that made it."""
         try:
-            await asyncio.to_thread(apply_location, self._settings, *before)
+            return await asyncio.to_thread(vpn_is_healthy, self._settings)
+        except AppError:
+            return False
+
+    async def _try_return(self, before: City, recovered: bool = False) -> bool:
+        try:
+            if recovered:
+                await asyncio.to_thread(recreate_dependents, self._settings)
+            else:
+                await asyncio.to_thread(apply_location, self._settings, *before)
         except AppError as exc:
             log.error("Auto-fix could not return to %s: %s", _place(before), exc.message)
             self._return_tried_at = time.time()
@@ -423,17 +458,19 @@ class AutoFix:
                     at=float(item["at"]),
                     kind=Kind(item["kind"]),
                     city=_city(item["city"]) if item["city"] else None,
+                    left=_city(item["left"]) if item["left"] else None,
                     outcome=Outcome(item["outcome"]),
                     note=str(item["note"]),
                 )
                 for item in saved["events"]
             ]
-            self._unshared = frozenset(str(torrent) for torrent in saved["unshared"])
+            self._unshared = {str(torrent): float(at) for torrent, at in saved["unshared"].items()}
             self._return_to = _city(saved["return_to"]) if saved["return_to"] else None
+            self._clogged_since = float(saved["clogged_since"]) if saved["clogged_since"] is not None else None
             self._on_since = float(saved["on_since"]) if saved["on_since"] is not None else None
         except FileNotFoundError:
             return
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             log.exception("Could not read %s, so auto-fix starts switched off", path)
 
     def _save(self) -> None:
@@ -441,18 +478,11 @@ class AutoFix:
             "on_since": self._on_since,
             "shortlist": self.shortlist,
             "events": [asdict(event) for event in self.events],
-            "unshared": sorted(self._unshared),
+            "unshared": self._unshared,
             "return_to": self._return_to,
+            "clogged_since": self._clogged_since,
         }
         _write_json(self._settings.state_path, state)
-
-
-def _started_fresh(events: list[Event], clogged_since: float) -> bool:
-    """Has qBittorrent been started again during this clog? A switch recreates it too."""
-    return any(
-        event.at >= clogged_since and not (event.kind is Kind.RESTART and event.outcome is Outcome.FAILED)
-        for event in events
-    )
 
 
 def _fresh_locations(settings: Settings) -> list[Location]:

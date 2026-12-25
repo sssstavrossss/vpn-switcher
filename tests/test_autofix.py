@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from app.auth import hash_password
 from app.autofix import Action, AutoFix, Event, Kind, Outcome, decide, untried_cities
 from app.config import Settings
-from app.dockerctl import restart_service
+from app.dockerctl import recreate_dependents, restart_service
 from app.errors import DockerError, LocationError, QbittorrentError
 from app.ipcheck import ExitStatus
 from app.locations import parse_locations
@@ -109,12 +109,19 @@ class World:
         self.city = AMSTERDAM
         self.did: list[object] = []
         self.unreachable: set[tuple[str, str]] = set()
+        self.recovered = False
         self.qbit: FakeQbittorrent | None = None
         monkeypatch.setattr("app.autofix.time.time", lambda: self.now)
         monkeypatch.setattr("app.autofix.fetch_status", lambda url, timeout: SERVERS)
         monkeypatch.setattr("app.autofix.read_current", lambda settings: CurrentLocation(*self.city))
         monkeypatch.setattr("app.autofix.restart_service", lambda settings, service: self.did.append(service))
+        monkeypatch.setattr("app.autofix.vpn_is_healthy", lambda settings: self.recovered)
+        monkeypatch.setattr("app.autofix.recreate_dependents", self._recreate_dependents)
         monkeypatch.setattr("app.autofix.apply_location", self._apply)
+
+    def _recreate_dependents(self, settings: Settings) -> None:
+        self.did.append("dependents")
+        self.qbit.down = False
 
     def _apply(self, settings: Settings, country: str, city: str) -> None:
         self.did.append((country, city))
@@ -174,7 +181,7 @@ def test_a_wrong_key_and_a_missing_qbittorrent_are_named(tmp_path: Path, qbit: F
 
 
 def _switches(*hours_ago: float, now: float) -> list[Event]:
-    return [Event(now - hours * HOUR, Kind.SWITCH, RIGA, Outcome.NO_HELP) for hours in hours_ago]
+    return [Event(now - hours * HOUR, Kind.SWITCH, RIGA, outcome=Outcome.NO_HELP) for hours in hours_ago]
 
 
 def test_decide(tmp_path: Path) -> None:
@@ -186,21 +193,24 @@ def test_decide(tmp_path: Path) -> None:
         return decide(settings, now - clogged_for, now - watching_for, events, now).action
 
     assert action(9 * MINUTE, []) is Action.WAIT
+    assert action(HOUR, [], watching_for=9 * MINUTE) is Action.WAIT
     assert action(10 * MINUTE, []) is Action.RESTART
-    # qBittorrent only just came back, so its readings are not settled yet.
-    assert action(HOUR, [], watching_for=4 * MINUTE) is Action.WAIT
     assert action(HOUR, [replace(restarted, at=now - 4 * MINUTE)]) is Action.WAIT
     assert action(HOUR, [restarted]) is Action.SWITCH
+    # qBittorrent only just came back, so its readings are not settled yet.
+    assert action(HOUR, [restarted], watching_for=4 * MINUTE) is Action.WAIT
     # One restart per clog, however long it lasts.
     assert action(9 * HOUR, [replace(restarted, at=now - 8 * HOUR)]) is Action.SWITCH
 
 
-def test_a_restart_that_wore_off_is_not_repeated_within_the_hour(tmp_path: Path) -> None:
+def test_a_new_clog_never_switches_before_its_own_restart(tmp_path: Path) -> None:
     now = 1_000_000.0
-    earlier = Event(now - 50 * MINUTE, Kind.RESTART, outcome=Outcome.FIXED)
-    for outcome, expected in [(Outcome.FIXED, Action.SWITCH), (Outcome.VPN_FINE, Action.RESTART)]:
-        events = [replace(earlier, outcome=outcome)]
-        assert decide(_bare_settings(tmp_path), now - 10 * MINUTE, 0, events, now).action is expected
+    settings = _bare_settings(tmp_path)
+    for outcome in (Outcome.FIXED, Outcome.VPN_FINE, Outcome.FAILED):
+        earlier = Event(now - 50 * MINUTE, Kind.RESTART, outcome=outcome)
+        waiting = decide(settings, now - 20 * MINUTE, 0, [earlier], now)
+        assert (waiting.action, waiting.until) == (Action.WAIT, now + 10 * MINUTE)
+        assert decide(settings, now - 20 * MINUTE, 0, [earlier], now + 10 * MINUTE).action is Action.RESTART
 
 
 def test_switch_limits(tmp_path: Path) -> None:
@@ -222,6 +232,8 @@ def test_untried_cities_leaves_out_the_current_and_recent_ones() -> None:
     shortlist = [AMSTERDAM, FRANKFURT, RIGA]
     assert untried_cities(shortlist, AMSTERDAM, _switches(1, now=now), now) == [FRANKFURT]
     assert untried_cities(shortlist, AMSTERDAM, _switches(7, now=now), now) == [FRANKFURT, RIGA]
+    left_amsterdam = [Event(now - HOUR, Kind.SWITCH, RIGA, AMSTERDAM, Outcome.NO_HELP)]
+    assert untried_cities(shortlist, RIGA, left_amsterdam, now) == [FRANKFURT]
 
 
 def test_city_load_is_the_average_of_its_servers() -> None:
@@ -279,15 +291,18 @@ def test_a_dead_download_never_moves_a_working_vpn(tmp_path: Path, qbit: FakeQbi
     autofix = _autofix(tmp_path, qbit, [FRANKFURT, RIGA], check_minutes=5)
     qbit.clog()
     qbit.dht_nodes = 300
-    world.run(autofix, 13 * 60, every=5)
+    world.run(autofix, 5 * 60, every=5)
     assert world.did == ["qbittorrent"]
+    # The verdict expires after six hours, and the check is repeated.
+    world.run(autofix, 8 * 60, every=5)
+    assert world.did == ["qbittorrent"] * 3
     assert autofix.events[-1].outcome is Outcome.VPN_FINE
     assert "nobody is sharing" in autofix.status
 
     # A download it has not judged yet starts a new check.
     qbit.torrents.append(_torrent("stalledDL", name="another"))
     world.run(autofix, 60, every=5)
-    assert world.did == ["qbittorrent", "qbittorrent"]
+    assert world.did == ["qbittorrent"] * 4
 
 
 def test_an_answer_for_a_seeding_torrent_also_proves_the_tunnel(
@@ -300,6 +315,19 @@ def test_an_answer_for_a_seeding_torrent_also_proves_the_tunnel(
     assert world.did == ["qbittorrent"]
 
 
+def test_a_seed_that_comes_and_goes_never_moves_a_working_vpn(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World
+) -> None:
+    autofix = _autofix(tmp_path, qbit, [FRANKFURT, RIGA])
+    qbit.dht_nodes = 300
+    for _ in range(14):
+        qbit.clog()
+        world.run(autofix, 12)
+        qbit.recover()
+        world.run(autofix, 1)
+    assert world.did == ["qbittorrent"] * 3
+
+
 def test_a_real_clog_is_noticed_after_a_dead_download_found_someone(
     tmp_path: Path, qbit: FakeQbittorrent, world: World
 ) -> None:
@@ -309,6 +337,8 @@ def test_a_real_clog_is_noticed_after_a_dead_download_found_someone(
     world.run(autofix, 30)
     qbit.recover()
     world.run(autofix, 60)
+    # The whole computer restarts, and the tunnel comes up dead.
+    autofix = AutoFix(_settings(tmp_path, qbit), SwitchGate())
     qbit.clog()
     qbit.dht_nodes = 0
     world.run(autofix, 17)
@@ -341,8 +371,8 @@ def test_it_keeps_trying_to_bring_a_dead_vpn_back(tmp_path: Path, qbit: FakeQbit
 
     # The switcher itself restarts, and AirVPN comes back a while later.
     autofix = AutoFix(_settings(tmp_path, qbit), SwitchGate())
-    world.run(autofix, 10)
-    assert set(world.did[3:]) == {AMSTERDAM}
+    world.run(autofix, 11)
+    assert world.did[3:] == [AMSTERDAM, AMSTERDAM]
     world.unreachable = set()
     world.run(autofix, 6)
     tries = len(world.did)
@@ -350,6 +380,20 @@ def test_it_keeps_trying_to_bring_a_dead_vpn_back(tmp_path: Path, qbit: FakeQbit
     qbit.recover()
     world.run(autofix, 30)
     assert (len(world.did), world.city) == (tries, AMSTERDAM)
+
+
+def test_a_vpn_that_came_back_by_itself_is_not_recreated(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World
+) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    world.qbit = qbit
+    world.unreachable = {RIGA, AMSTERDAM}
+    qbit.clog()
+    world.run(autofix, 16)
+    world.recovered = True
+    world.run(autofix, 5)
+    assert world.did == ["qbittorrent", RIGA, AMSTERDAM, "dependents"]
+    assert qbit.down is False
 
 
 def test_it_stops_after_three_switches(
@@ -366,6 +410,14 @@ def test_it_stops_after_three_switches(
     world.run(autofix, 13 * 60, every=5)
     assert world.did == ["qbittorrent", *cities[:3]]
     assert "so it stopped" in autofix.status
+
+    # Neither a night's sleep nor a reboot counts as a new clog.
+    world.now += 8 * HOUR
+    world.run(autofix, 60, every=5)
+    autofix = AutoFix(autofix._settings, SwitchGate())
+    world.now += 8 * HOUR
+    world.run(autofix, 60, every=5)
+    assert len(world.did) == 4
 
     # Off and on is a request to try again.
     autofix.turn(False)
@@ -384,9 +436,23 @@ def test_an_empty_shortlist_restarts_once_and_never_switches(
     assert "no other city on the shortlist" in autofix.status
 
 
-@pytest.mark.parametrize(("interruption", "quiet_minutes"), [("qbittorrent down", 5), ("asleep", 10)])
+def test_a_restart_that_fails_never_leads_to_a_switch(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(settings: Settings, service: str) -> None:
+        world.did.append("failed restart")
+        raise DockerError("no such service")
+
+    monkeypatch.setattr("app.autofix.restart_service", broken)
+    autofix = _autofix(tmp_path, qbit, [RIGA], check_minutes=5)
+    qbit.clog()
+    world.run(autofix, 3 * 60, every=5)
+    assert set(world.did) == {"failed restart"}
+
+
+@pytest.mark.parametrize("interruption", ["qbittorrent down", "asleep"])
 def test_time_without_readings_is_not_clogged_time(
-    tmp_path: Path, qbit: FakeQbittorrent, world: World, interruption: str, quiet_minutes: int
+    tmp_path: Path, qbit: FakeQbittorrent, world: World, interruption: str
 ) -> None:
     autofix = _autofix(tmp_path, qbit, [RIGA])
     qbit.clog()
@@ -397,19 +463,23 @@ def test_time_without_readings_is_not_clogged_time(
         qbit.down = True
         world.run(autofix, 30)
         qbit.down = False
-    world.run(autofix, quiet_minutes)
+    world.run(autofix, 10)
     assert world.did == []
     world.run(autofix, 1)
     assert world.did == ["qbittorrent"]
 
 
+@pytest.mark.parametrize("back_on", [False, True])
 def test_turning_it_off_cancels_a_fix_that_is_about_to_start(
-    tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch, back_on: bool
 ) -> None:
     autofix = _autofix(tmp_path, qbit, [RIGA])
 
     def slow_list(url: str, timeout: float) -> dict:
+        world.now += 5
         autofix.turn(False)
+        if back_on:
+            autofix.turn(True)
         return SERVERS
 
     monkeypatch.setattr("app.autofix.fetch_status", slow_list)
@@ -534,8 +604,12 @@ def test_the_restart_leaves_the_vpn_alone(tmp_path: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr("app.dockerctl.subprocess.run", fake_run)
     restart_service(_bare_settings(tmp_path), "qbittorrent")
+    recreate_dependents(_bare_settings(tmp_path))
     project = ["docker", "compose", "--project-directory", str(tmp_path)]
-    assert commands == [[*project, "restart", "--no-deps", "qbittorrent"]]
+    assert commands == [
+        [*project, "restart", "--no-deps", "qbittorrent"],
+        [*project, "up", "-d", "--force-recreate", "--no-deps", "qbittorrent"],
+    ]
 
 
 def test_the_page_says_when_the_key_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

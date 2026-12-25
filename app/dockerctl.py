@@ -56,6 +56,17 @@ def recreate(settings: Settings) -> None:
     run_command(command, cwd=settings.stack_dir, timeout=settings.compose_timeout)
 
 
+def recreate_dependents(settings: Settings) -> None:
+    """Recreate only the services that share the VPN's network, not the VPN."""
+    command = compose_base(settings) + ["up", "-d", "--force-recreate", "--no-deps", *settings.dependent_services]
+    run_command(command, cwd=settings.stack_dir, timeout=settings.compose_timeout)
+
+
+def vpn_is_healthy(settings: Settings) -> bool:
+    health, _ = inspect_health(resolve_container(settings))
+    return health == "healthy"
+
+
 def restart_service(settings: Settings, service: str) -> None:
     """Restart one service in place. It keeps the VPN container's network."""
     command = compose_base(settings) + ["restart", "--no-deps", service]

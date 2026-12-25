@@ -30,14 +30,14 @@ Once a minute it checks for a clog. All three of these have to be true:
 
 When that lasts 10 minutes:
 
-1. It restarts qBittorrent. The tunnel stays up. This step is skipped if a restart fixed a clog less than an hour ago.
-2. Five minutes later it looks again. If any DHT node or tracker has answered since the restart, the tunnel works and nobody is sharing those downloads. It then leaves the VPN alone and ignores those downloads until they find a peer.
-3. If nothing has answered, it switches to the least busy city on the shortlist, leaving out the current city and any it used in the last 6 hours. A city that does not connect is undone, and the VPN goes back to the one before it. If that fails too, it retries every 5 minutes until the VPN is back.
+1. It restarts qBittorrent. The tunnel stays up. It does this at most once an hour.
+2. Five minutes later it looks again. If any DHT node or tracker has answered since the restart, the tunnel works and nobody is sharing those downloads. It then leaves the VPN alone and ignores those downloads until they find a peer, or for 6 hours.
+3. If nothing has answered, it switches to the least busy city on the shortlist, leaving out the current city and any it used or left in the last 6 hours. A city that does not connect is undone, and the VPN goes back to the one before it. If that fails too, it retries every 5 minutes until the VPN is back.
 4. After 3 switches in one clog it stops, and starts again when torrents recover, someone picks a city, or someone turns it off and on. Left alone, it never makes more than 3 switches in 6 hours.
 
 A clog can take longer than 10 minutes to show. A tracker keeps its last status until the next announce, and each tracker sets how soon that may be. Auto-fix asks for a new one every 10 minutes while downloads have no peers.
 
-Time when the computer was asleep or qBittorrent could not be reached does not count as clogged. Auto-fix also does nothing while AirVPN's website is unreachable, because then the home connection is the likely problem. A city switch also interrupts everything else that uses the tunnel, such as a Tailscale exit node. The page keeps a history of what it tried and whether it helped.
+After the computer wakes up, or qBittorrent comes back, it watches afresh before it does anything. Auto-fix also does nothing while AirVPN's website is unreachable, because then the home connection is the likely problem. A city switch also interrupts everything else that uses the tunnel, such as a Tailscale exit node. The page keeps a history of what it tried and whether it helped.
 
 To set it up, use qBittorrent 5.2 or newer:
 
