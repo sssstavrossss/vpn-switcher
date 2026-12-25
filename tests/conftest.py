@@ -10,7 +10,7 @@ from app.errors import DockerError
 def no_gluetun_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep tests away from the real Docker. One that needs the list sets it."""
 
-    def unavailable(settings: Settings) -> set[tuple[str, str]]:
+    def unavailable(settings: Settings) -> dict[tuple[str, str], set[str]]:
         raise DockerError("no Docker in tests")
 
-    monkeypatch.setattr("app.locations.gluetun_cities", unavailable)
+    monkeypatch.setattr("app.locations.gluetun_servers", unavailable)

@@ -102,8 +102,8 @@ def inspect_env(container: str) -> dict[str, str]:
     return env
 
 
-def gluetun_cities(settings: Settings) -> set[tuple[str, str]]:
-    """Every (country, city) in Gluetun's own AirVPN list, in lower case.
+def gluetun_servers(settings: Settings) -> dict[tuple[str, str], set[str]]:
+    """Server addresses in Gluetun's own AirVPN list, by lower-case (country, city).
 
     The list ships with Gluetun's image. Printing it does not touch the
     running tunnel.
@@ -114,13 +114,16 @@ def gluetun_cities(settings: Settings) -> set[tuple[str, str]]:
         cwd=None,
         timeout=_INSPECT_TIMEOUT,
     )
+    servers: dict[tuple[str, str], set[str]] = {}
     try:
-        cities = {(item["country"].casefold(), item["city"].casefold()) for item in json.loads(completed.stdout)}
+        for item in json.loads(completed.stdout):
+            place = (item["country"].casefold(), item["city"].casefold())
+            servers.setdefault(place, set()).update(item["ips"])
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise DockerError("Gluetun printed a server list this app cannot read.") from exc
-    if not cities:
+    if not servers:
         raise DockerError("Gluetun printed an empty server list.")
-    return cities
+    return servers
 
 
 def inspect_health(container: str) -> tuple[str, str]:
