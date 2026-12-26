@@ -545,6 +545,20 @@ def test_it_waits_for_a_switch_from_the_page(tmp_path: Path, qbit: FakeQbittorre
     assert world.did == []
 
 
+def test_the_mood_follows_the_checks(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [FRANKFURT])
+    assert autofix.mood == "wait"
+    qbit.clog()
+    world.run(autofix, 1)
+    assert autofix.mood == "bad"
+    qbit.recover()
+    world.run(autofix, 1)
+    assert autofix.mood == "ok"
+    qbit.down = True
+    world.run(autofix, 1)
+    assert autofix.mood == "wait"
+
+
 def test_state_survives_a_restart_and_a_damaged_file_turns_it_off(
     tmp_path: Path, qbit: FakeQbittorrent, world: World
 ) -> None:
@@ -568,15 +582,43 @@ def test_the_page_turns_it_on_and_saves_cities(
 ) -> None:
     client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
     page = client.post("/autofix/cities", data={"csrf_token": csrf, "city": ["Latvia|Riga", "Germany|Frankfurt"]})
-    assert "Cities it may use (2)" in page.text
+    assert "the 2 cities you ticked" in page.text
     page = client.post("/autofix", data={"csrf_token": csrf, "on": "true"})
-    assert "Turn off" in page.text
+    assert 'aria-checked="true"' in page.text
     # Turning it on must not lose the cities.
     assert client.app.state.autofix.shortlist == [RIGA, FRANKFURT]
     assert client.get("/autofix").json()["status"] == "Checking…"
 
     client.post("/autofix", data={"csrf_token": "forged", "on": "false"})
     assert client.app.state.autofix.enabled is True
+
+
+def test_the_script_gets_json_answers(tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
+    client.headers["Accept"] = "application/json"
+    saved = client.post("/autofix/cities", data={"csrf_token": csrf, "city": "Latvia|Riga"}).json()
+    assert (saved["ok"], saved["on"]) == (True, False)
+    assert "the city you ticked" in saved["plan"]
+    turned_on = client.post("/autofix", data={"csrf_token": csrf, "on": "true"}).json()
+    assert (turned_on["on"], turned_on["mood"]) == (True, "wait")
+
+    for path in ("/autofix", "/autofix/cities"):
+        assert client.post(path, data={"csrf_token": "forged"}).status_code == 403
+    client.post("/logout", data={"csrf_token": csrf})
+    for path in ("/autofix", "/autofix/cities"):
+        assert client.post(path, data={"csrf_token": csrf}).status_code == 401
+    assert client.app.state.autofix.enabled is True
+    assert client.app.state.autofix.shortlist == [RIGA]
+
+
+def test_a_ticked_city_that_is_down_stays_ticked(
+    tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
+    client.post("/autofix/cities", data={"csrf_token": csrf, "city": ["Latvia|Riga", "Norway|Oslo"]})
+    page = client.get("/").text
+    assert '<input type="hidden" name="city" value="Norway|Oslo">' in page
+    assert '<input type="hidden" name="city" value="Latvia|Riga">' not in page
 
 
 def test_the_server_runs_the_checks(tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -627,7 +669,7 @@ def test_the_page_says_when_the_key_is_missing(tmp_path: Path, monkeypatch: pyte
     client, csrf = _signed_in(_bare_settings(tmp_path), monkeypatch)
     page = client.post("/autofix", data={"csrf_token": csrf, "on": "true"})
     assert "Needs a qBittorrent API key" in page.text
-    assert "Turn on" not in page.text
+    assert 'role="switch"' not in page.text
     assert client.app.state.autofix.enabled is False
 
 

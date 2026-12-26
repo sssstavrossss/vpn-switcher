@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Settings · VPN switcher{% endblock %}
+{% block body %}
+<main class="settings">
+  <header class="top">
+    <a class="round" href="/" aria-label="Back to the map">{{ icon("back") }}</a>
+    <h1>Settings</h1>
+  </header>
+  <noscript><p class="muted">Changing the colours needs JavaScript, and it is off in this browser.</p></noscript>
+  <fieldset class="card">
+    <legend>Background</legend>
+    <div class="themes">
+      {% for theme in ("graphite", "midnight", "charcoal", "black", "forest", "plum") %}
+      <label>
+        <input type="radio" name="theme" value="{{ theme }}"{% if theme == "black" %} checked{% endif %}>
+        <span class="preview" data-theme="{{ theme }}"><span><i></i><i></i></span></span>
+        <span class="name">{{ theme | capitalize }}{{ icon("check") }}</span>
+      </label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <fieldset class="card">
+    <legend>Accent</legend>
+    <div class="accents">
+      {% for accent in ("mono", "lagoon", "sunset", "berry", "meadow", "glacier") %}
+      <label>
+        <input type="radio" name="accent" value="{{ accent }}"{% if accent == "mono" %} checked{% endif %}>
+        <span class="dot" data-accent="{{ accent }}">{{ icon("check") }}</span>
+        <span class="name">{{ accent | capitalize }}</span>
+      </label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <p class="muted">Saved on this device. Your phone and your computer can look different.</p>
+  <form method="post" action="/logout">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="button">Sign out</button>
+  </form>
+</main>
+{% endblock %}

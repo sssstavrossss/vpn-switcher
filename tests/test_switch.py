@@ -6,6 +6,7 @@ sends requests without opening a port.
 """
 
 import asyncio
+import re
 import subprocess
 from pathlib import Path
 
@@ -18,10 +19,11 @@ from app.dockerctl import compose_up_command, docker_subprocess_env, run_command
 from app.errors import BadRequestError, DockerError, SwitchBusyError
 from app.ipcheck import ExitStatus, parse_exit_payload, parse_ip_payload, resolve_exit
 from app.locations import Location
-from app.main import create_app
+from app.main import STATIC_DIR, STATIC_URL, create_app
 from app.switcher import CurrentLocation, SwitchGate, choose_display, perform_switch
 
 PASSWORD_HASH = hash_password("test-password")
+STATIC_FILES = [f"{STATIC_URL}/{path.name}" for path in STATIC_DIR.iterdir()]
 
 SAMPLE = {
     "servers": [
@@ -318,10 +320,7 @@ def test_login_and_switch_through_the_app(tmp_path: Path, monkeypatch: pytest.Mo
         assert "Amsterdam" in signed_in.text
         assert "Frankfurt" in signed_in.text
         assert "Phoenix" not in signed_in.text
-        # Germany sorts before the Netherlands. The header also names the
-        # current city, so compare the country headings rather than the
-        # first time each city string appears.
-        assert signed_in.text.index("<h2>Germany</h2>") < signed_in.text.index("<h2>Netherlands</h2>")
+        assert 'aria-current="true"' in _row(signed_in.text, "Amsterdam")
 
         denied = client.post(
             "/switch",
@@ -383,13 +382,14 @@ def test_empty_env_shows_the_auto_picked_city(tmp_path: Path, monkeypatch: pytes
         )
     assert page.status_code == 200
     assert "No location selected" not in page.text
-    assert '<h1 id="place">Amsterdam, Netherlands</h1>' in page.text
+    assert '<h1 id="place">Amsterdam</h1>' in page.text
+    assert '<p id="country">Netherlands</p>' in page.text
     assert "Auto-picked" in page.text
     assert "Exit 203.0.113.50" in page.text
-    assert 'aria-pressed="true"' in page.text.split('data-city="Amsterdam"', 1)[1][:500]
-    assert 'aria-pressed="false"' in page.text.split('data-city="Frankfurt"', 1)[1][:500]
+    assert 'aria-current="true"' in _row(page.text, "Amsterdam")
+    assert "aria-current" not in _row(page.text, "Frankfurt")
 
-    # /status reports the same choice, so the script can mark the switch
+    # /status reports the same choice, so the script can mark the city
     # if the first paint did not.
     with TestClient(app) as client:
         client.post(
@@ -426,7 +426,7 @@ def test_empty_env_says_unknown_when_the_exit_has_no_city(tmp_path: Path, monkey
     assert "No location selected" not in page.text
     assert "Location unknown" in page.text
     assert "could not be read" in page.text
-    assert 'aria-pressed="true"' not in page.text
+    assert "aria-current" not in page.text
 
 
 # FastAPI would otherwise publish these with no session. /docs/oauth2-redirect
@@ -457,7 +457,7 @@ def test_generated_docs_are_not_published(tmp_path: Path) -> None:
 def test_anonymous_visitors_only_receive_login_and_static_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A 200 with no session is the login page or a file under /static.
+    """A 200 with no session is the login page or a static file.
 
     Other routes redirect to login or answer 401. Docker and AirVPN are
     patched so a route that forgot its login check fails here instead of
@@ -470,16 +470,49 @@ def test_anonymous_visitors_only_receive_login_and_static_files(
         for method, path in _anonymous_requests(app):
             response = client.request(method, path, follow_redirects=False)
             if response.status_code == 200:
-                assert path == "/login" or path in {"/static/style.css", "/static/app.js"}, (
-                    method,
-                    path,
-                )
+                assert path == "/login" or path in STATIC_FILES, (method, path)
             else:
                 assert response.status_code in {303, 307, 401, 403, 404, 405}, (
                     method,
                     path,
                     response.status_code,
                 )
+
+
+def test_the_login_page_only_links_to_static_files_that_exist(tmp_path: Path) -> None:
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        links = re.findall(r'(?:src|href)="(/static/[^"#]+)', client.get("/login").text)
+        assert {Path(link).suffix for link in links} >= {".css", ".js"}
+        for link in links:
+            assert client.get(link).status_code == 200, link
+
+
+def test_settings_needs_a_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: SAMPLE)
+    monkeypatch.setattr("app.dockerctl.subprocess.run", lambda command, **kwargs: _empty_inspect(command))
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        assert client.get("/settings", follow_redirects=False).headers["location"] == "/login"
+        client.post("/login", data={"csrf_token": _csrf(client.get("/login").text), "password": "test-password"})
+        assert "Background" in client.get("/settings").text
+
+
+def test_text_from_airvpn_is_escaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = {"country_name": "<i>Latvia</i>", "location": '"><script>x</script>', "continent": "Europe", "health": "ok"}
+    monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: {"servers": [server]})
+    monkeypatch.setattr("app.dockerctl.subprocess.run", lambda command, **kwargs: _empty_inspect(command))
+    monkeypatch.setattr("app.main.resolve_exit", lambda s, timeout=None: ExitStatus(error="No exit."))
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        page = client.post(
+            "/login", data={"csrf_token": _csrf(client.get("/login").text), "password": "test-password"}
+        ).text
+    assert "&lt;i&gt;Latvia" in page
+    assert "<i>Latvia" not in page
+    assert "<script>x" not in page
+
+
+def _row(html: str, city: str) -> str:
+    """The opening tag of a city's row."""
+    return next(tag for tag in re.findall(r"<tr [^>]+>", html) if f'data-city="{city}"' in tag)
 
 
 def _anonymous_requests(app) -> list[tuple[str, str]]:
@@ -489,15 +522,8 @@ def _anonymous_requests(app) -> list[tuple[str, str]]:
     requests: list[tuple[str, str]] = []
     for route in app.routes:
         path = getattr(route, "path", None)
-        if isinstance(route, Mount) and path == "/static":
-            requests.extend(
-                [
-                    ("GET", "/static/style.css"),
-                    ("GET", "/static/app.js"),
-                    ("GET", "/static"),
-                    ("GET", "/static/"),
-                ]
-            )
+        if isinstance(route, Mount) and path == STATIC_URL:
+            requests.extend(("GET", file) for file in [*STATIC_FILES, STATIC_URL, f"{STATIC_URL}/"])
             continue
         methods = getattr(route, "methods", None)
         if not path or not methods or "{" in path:
