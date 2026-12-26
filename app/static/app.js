@@ -200,9 +200,9 @@ function showComparison() {
   element("compare-go").textContent = `Switch to ${city.label}`;
   element("compare-go").hidden = city === here;
   compare.classList.toggle("alone", !here || city === here);
-  for (const [name, { score }] of Object.entries(METRICS)) {
+  for (const [name, { level, score }] of Object.entries(METRICS)) {
     const row = compare.querySelector(`tr.${name}`);
-    const better = here && score(city) > score(here);
+    const better = here && level(here) !== null && score(city) > score(here);
     row.querySelector(".was").textContent = here?.text[name] ?? "";
     row.querySelector(".new").replaceChildren(city.text[name], ...(better ? [betterMark()] : []));
   }
@@ -228,6 +228,7 @@ function betterMark() {
 
 // --- Switching ---
 
+// Answers true when the page now shows the city that is in use.
 async function loadStatus() {
   const seen = switches;
   let status;
@@ -237,11 +238,11 @@ async function loadStatus() {
     status = { ok: false };
   }
   if (seen !== switches || busy) {
-    return;
+    return false;
   }
   if (!status.ok) {
     showExit(null, status.detail || "Couldn't read the exit IP.");
-    return;
+    return false;
   }
   if (banner.dataset.kind === "busy") {
     banner.hidden = true;
@@ -263,6 +264,7 @@ async function loadStatus() {
     setHere(city ?? null);
   }
   showExit(status.exit_ip, status.exit_ip ? status.exit_label : status.exit_detail);
+  return true;
 }
 
 async function switchTo(city) {
@@ -427,10 +429,9 @@ async function loadAutofix() {
   const failed = !banner.hidden && banner.dataset.kind === "error";
   if (!picked && !failed && !autofix.querySelector("details[open]")) {
     window.location.reload();
-  } else if (state.latest !== followed) {
+  } else if (state.latest !== followed && (await loadStatus())) {
     // A reload would close what is being read, so only the city is updated.
     followed = state.latest;
-    loadStatus();
   }
 }
 

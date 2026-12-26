@@ -240,6 +240,10 @@ function overlap(start, length, centre, radius) {
 function circle(levels, scale) {
   const group = svg("g", { class: "slices", transform: `scale(${scale})` });
   levels.forEach((level, index) => {
+    // An unknown number leaves a gap. An empty slice would mean the worst.
+    if (level === null) {
+      return;
+    }
     group.append(svg("path", { d: slice(index, SLICE_LENGTHS.at(-1)) }));
     if (level) {
       group.append(svg("path", { class: "filled", d: slice(index, SLICE_LENGTHS[level]) }));
