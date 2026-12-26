@@ -185,6 +185,31 @@ def test_a_city_whose_servers_were_all_replaced_is_not_offered(monkeypatch: pyte
     assert [item.city for item in LocationCache(_settings(tmp_path)).get()] == ["Stockholm"]
 
 
+def test_city_numbers_count_only_servers_gluetun_can_reach() -> None:
+    def server(address: str, **numbers: object) -> dict:
+        place = {"country_name": "Latvia", "location": "Riga", "continent": "Europe", "health": "ok"}
+        return {**place, "ip_v4_in1": address, **numbers}
+
+    payload = {
+        "servers": [
+            server("192.0.2.1", currentload=20, bw=2000, bw_max=10000, users=100),
+            server("192.0.2.2", currentload=80, bw=12000, bw_max=10000, users=50),
+            server("192.0.2.3", users=7),
+            server("192.0.2.99", currentload=1, bw=0, bw_max=20000, users=900),
+        ]
+    }
+    known = {("latvia", "riga"): {"192.0.2.1", "192.0.2.2", "192.0.2.3"}}
+    [riga] = parse_locations(payload, frozenset(), known)
+    assert (riga.load, riga.free) == (50, 4)
+    assert (riga.servers, riga.servers_with_room, riga.users) == (3, 1, 157)
+
+
+def test_city_numbers_are_unknown_when_airvpn_leaves_them_out() -> None:
+    [frankfurt, _] = parse_locations(SAMPLE, frozenset({"europe"}))
+    assert (frankfurt.load, frankfurt.free) == (None, None)
+    assert (frankfurt.servers, frankfurt.servers_with_room) == (2, 0)
+
+
 def test_gluetun_servers_reads_the_running_container(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     riga = {"vpn": "wireguard", "country": "Latvia", "city": "Riga"}
     printed = json.dumps([{**riga, "ips": ["192.0.2.1"]}, {**riga, "ips": ["192.0.2.2", "2001:db8::2"]}])
