@@ -2,9 +2,39 @@
 
 [![CI](https://github.com/sssstavrossss/vpn-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/sssstavrossss/vpn-switcher/actions/workflows/ci.yml)
 
-A small self-hosted web page for changing the exit location of a [Gluetun](https://github.com/qdm12/gluetun) container (AirVPN, WireGuard) from a phone browser. It runs in its own container, on a private network such as Tailscale, behind a single password.
+A small self-hosted web page for changing the exit location of a [Gluetun](https://github.com/qdm12/gluetun) container (AirVPN, WireGuard) from a phone or a computer. It runs in its own container, on a private network such as Tailscale, behind a single password.
 
 Picking a city writes that country and city into the VPN stack's `.env` file and recreates the VPN container, plus any container that shares its network (`network_mode: service:<vpn>`). Gluetun's kill switch keeps traffic from leaking while the tunnel comes back.
+
+![The page on a computer: the current city, auto-fix, a map of Europe, and the list of cities](docs/page.png)
+
+<img src="docs/phone.png" alt="The same page on a phone" width="300">
+
+The pictures show example data.
+
+## The page
+
+The map and the list show the same three numbers for each city:
+
+- **How busy:** the average load of the city's servers.
+- **Free speed:** the bandwidth that is left on each server, on average.
+- **With room:** how many of the servers are under 80% load.
+
+The numbers come from AirVPN's status list and count only the servers this Gluetun can connect to. The page reads them when it loads. They can be up to 5 minutes old (`LOCATION_CACHE_SECONDS`), or older while AirVPN does not answer.
+
+On the map:
+
+- Each circle is a city, cut into three slices. Clockwise from the top they are how busy, free speed, and with room. A longer slice is better.
+- The shade of a country is one of those numbers, for all of its cities together. The buttons above the map choose which one, and sort the list by it.
+- The ring that pulses is the city you are in.
+
+Pick a city on the map or in the list to compare it with the current one before you switch. A country picks its best city. The **Switch** buttons in the list, which a computer shows, switch right away.
+
+A city in a place the map does not know has no circle, but it is still in the list. The map covers Europe. With other regions in `LOCATION_REGIONS`, the page shows the list, and the map only if some of the cities are on it.
+
+The button at the top right opens the settings: six backgrounds, six accent colours, and signing out. The colours are saved in the browser, so each device keeps its own.
+
+Without JavaScript the page has no map and no colour settings. Switching and auto-fix still work, and reload the page.
 
 ## How a switch works
 
@@ -45,7 +75,7 @@ To set it up, use qBittorrent 5.2 or newer:
 
 1. In qBittorrent, open Options, WebUI, and create an API key.
 2. Set `QBITTORRENT_URL` (for example `http://gluetun:8080`, since qBittorrent uses Gluetun's network) and `QBITTORRENT_API_KEY` on this container.
-3. On the page, tick the cities it may use, save, and turn it on.
+3. On the page, tick the cities it may use, and turn it on. A tick is saved right away.
 
 The on/off state, shortlist, history, and ignored downloads are kept in `.vpn-switcher.json` in the stack directory. The API key is not written there.
 
@@ -179,14 +209,15 @@ Run a single process. The command in the image does. A second worker would not s
 
 The heading is the location saved in the stack `.env`, read from the running container (`CONTAINER_COUNTRY_ENV` / `CONTAINER_CITY_ENV`, falling back to the `.env` key names). If the container cannot be read, the page shows the `.env` values and says so. If the container and the file disagree, the container wins and the page says the file is different.
 
-When both the country and the city are empty, Gluetun has picked a server itself. The heading then shows where the tunnel actually is, with the note "Auto-picked", and that city's switch is on if the name matches the list. The preferred source is Gluetun's control server (`GLUETUN_CONTROL_URL`): it already knows the city and uses a full country name. If that URL is unset, or the control server has no city, the page uses the same exit lookup as the line under the heading (`GLUETUN_PROXY_URL` and `IP_INFO_URL`). A 2-letter country code from that lookup (ipinfo.io sends "NL") is matched to AirVPN's country code. If the city cannot be read, the heading says the location is unknown.
+When both the country and the city are empty, Gluetun has picked a server itself. The heading then shows where the tunnel actually is, with the note "Auto-picked", and that city is marked "You're here" if the name matches the list. The preferred source is Gluetun's control server (`GLUETUN_CONTROL_URL`): it already knows the city and uses a full country name. If that URL is unset, or the control server has no city, the page uses the same exit lookup as the line under the heading (`GLUETUN_PROXY_URL` and `IP_INFO_URL`). A 2-letter country code from that lookup (ipinfo.io sends "NL") is matched to AirVPN's country code. If the city cannot be read, the heading says the location is unknown.
 
 ## Security
 
 - **The Docker socket is full control of the host's containers.** Anyone who can act as this app can start, stop, and replace them. Keep the app on a private network. Publish its port on a tailnet address or on `127.0.0.1`, not on a public interface.
 - One shared password. The plain password is never stored. Login is checked against the bcrypt hash, and failed attempts are rate-limited in memory (per process, reset on restart).
 - The session cookie is signed, `HttpOnly`, and `SameSite=Lax`. Set `SECURE_COOKIE=true` behind HTTPS so the browser only sends it on HTTPS.
-- Login, logout, and the switch POST all require a CSRF token from the session.
+- Login, logout, switching, and every auto-fix change require a CSRF token from the session.
+- The page loads nothing from other sites. The font, map, flags, and icons are served by the app.
 - The generated API docs (`/docs`, `/redoc`, `/openapi.json`) are turned off. Someone who is not logged in only receives the login page and its static files.
 - Docker errors are shown in the page. Lines that look like a private key, password, or token are removed first, because Compose sometimes echoes a service's environment when a command fails.
 - Do not commit `.env`. It is gitignored. `.env.example` has placeholders only.
@@ -208,10 +239,15 @@ The layout is the whole design. There is no framework beyond FastAPI, and no dat
 | `app/switcher.py` | One switch, start to finish, and the one-at-a-time lock. |
 | `app/qbittorrent.py` | Asks qBittorrent about peers and trackers, and decides if that is a clog. |
 | `app/autofix.py` | The auto-fix rules, the loop that applies them, and its saved state. |
-| `app/templates/` | Jinja HTML. One login page, one location page. |
-| `app/static/app.js` | Stays on the page and shows "Switching…". The forms work without it. |
-| `app/static/style.css` | Mobile layout. |
-| `tests/` | pytest. Docker and AirVPN are faked. |
+| `app/templates/` | Jinja HTML: the login page, the main page, and the settings page. |
+| `app/static/app.js` | The list, comparing, switching, and auto-fix without a reload. The forms work without it. |
+| `app/static/map.js` | Draws the map and its circles. |
+| `app/static/metrics.js` | The three numbers, and what counts as good for each. |
+| `app/static/look.js` | Saves and applies the colours picked in the settings. |
+| `app/static/style.css` | Colours and layout, phone first. |
+| `app/static/europe.json`, `flags.svg` | Country outlines, city positions, and flags. Written by `tools/build_assets.py`. |
+| `tools/build_assets.py` | Rebuilds those two files. Run it after adding a city or a country in it. |
+| `tests/` | pytest. Docker, AirVPN, and qBittorrent are faked. |
 | `.github/workflows/ci.yml` | pytest and a Docker image build on pull requests and on pushes to `main`. |
 
 A few Python shapes that map to C#:
@@ -235,3 +271,11 @@ docker build -t vpn-switcher .
 `pytest` does not need Docker or a network. The image build does need network access, to download the Docker CLI and Compose plugin.
 
 The same two commands run in GitHub Actions on every pull request to `main` and on every push to `main`. The image is built there and not pushed.
+
+## Credits
+
+- Country outlines: [world-atlas](https://github.com/topojson/world-atlas), from [Natural Earth](https://www.naturalearthdata.com/) data
+- Flags: [circle-flags](https://github.com/HatScripts/circle-flags)
+- Font: [Inter](https://rsms.me/inter/)
+
+Their licences are in [`app/static/third-party.txt`](app/static/third-party.txt).

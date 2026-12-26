@@ -16,10 +16,12 @@ transformation below is the one in Gluetun's AirVPN updater:
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass
 from statistics import fmean
 
 import httpx
@@ -29,6 +31,9 @@ from app.dockerctl import gluetun_servers
 from app.errors import DockerError, LocationError
 
 log = logging.getLogger(__name__)
+
+# A server under this load, in percent, counts as having room.
+ROOM_BELOW = 80
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,11 @@ class Location:
     country_code: str = ""
     # Average load of the city's working servers, in percent.
     load: float | None = None
+    # Average unused bandwidth of those servers, in Gbit/s.
+    free: float | None = None
+    servers: int = 0
+    servers_with_room: int | None = None
+    users: int = 0
 
 
 def gluetun_city(location: str) -> str:
@@ -153,51 +163,89 @@ def _is_country_code(value: str) -> bool:
     return len(value) == 2 and value.isalpha()
 
 
-def parse_locations(payload: dict, regions: frozenset[str]) -> list[Location]:
-    """Filter, de-duplicate, and sort the status document.
+def parse_locations(
+    payload: dict,
+    regions: frozenset[str],
+    known: Mapping[tuple[str, str], set[str]] | None = None,
+) -> list[Location]:
+    """Filter, group by city, and sort the status document.
 
     `regions` holds lower-case continent names. An empty set keeps every
     continent. Servers Gluetun would skip (health other than "ok") are
     skipped here too, so the page does not offer a city that is down.
+
+    `known` is Gluetun's own list, by city. With it, a city is offered only
+    if one of the servers Gluetun would use there still works, and the
+    city's numbers come from those servers.
     """
     servers = payload.get("servers")
     if not isinstance(servers, list):
         raise LocationError("AirVPN status response has no servers list.")
+    working = [
+        server
+        for server in servers
+        if isinstance(server, dict) and str(server.get("health", "")).casefold() == "ok"
+    ]
+    # Without addresses in AirVPN's answer, knowing the city has to do.
+    has_addresses = any(_addresses(server) for server in working)
 
-    found: dict[tuple[str, str], Location] = {}
-    loads: dict[tuple[str, str], list[float]] = {}
-    for server in servers:
-        if not isinstance(server, dict):
+    by_city: dict[tuple[str, str], list[dict]] = {}
+    for server in working:
+        country, city = _text(server, "country_name"), gluetun_city(_text(server, "location"))
+        if not country or not city:
             continue
-        if str(server.get("health", "")).casefold() != "ok":
+        if regions and _text(server, "continent").casefold() not in regions:
             continue
-        country = str(server.get("country_name") or "").strip()
-        raw_city = str(server.get("location") or "").strip()
-        region = str(server.get("continent") or "").strip()
-        country_code = str(server.get("country_code") or "").strip().upper()
-        if not country or not raw_city:
-            continue
-        if regions and region.casefold() not in regions:
-            continue
-        city = gluetun_city(raw_city)
-        if not city:
-            continue
-        key = (country.casefold(), city.casefold())
-        load = server.get("currentload")
-        if isinstance(load, (int, float)):
-            loads.setdefault(key, []).append(load)
-        if key in found:
-            continue
-        found[key] = Location(
-            country=country,
-            city=city,
-            label=raw_city,
-            region=region,
-            country_code=country_code,
-        )
+        by_city.setdefault((country.casefold(), city.casefold()), []).append(server)
 
-    places = [replace(place, load=fmean(loads[key])) if key in loads else place for key, place in found.items()]
+    places = []
+    for key, listed in by_city.items():
+        used = listed
+        if known is not None:
+            addresses = known.get(key, set())
+            if not addresses:
+                continue
+            if has_addresses:
+                used = [server for server in working if addresses & _addresses(server)]
+        if used:
+            places.append(_location(listed[0], used))
     return sorted(places, key=lambda item: (item.country.casefold(), item.label.casefold()))
+
+
+def _location(named: dict, servers: list[dict]) -> Location:
+    """One city: its name from one server, and its numbers from all it has."""
+    loads = [load for server in servers if (load := _number(server, "currentload")) is not None]
+    free = [
+        max(limit - used, 0) / 1000
+        for server in servers
+        if (limit := _number(server, "bw_max")) is not None and (used := _number(server, "bw")) is not None
+    ]
+    return Location(
+        country=_text(named, "country_name"),
+        city=gluetun_city(_text(named, "location")),
+        label=_text(named, "location"),
+        region=_text(named, "continent"),
+        country_code=_text(named, "country_code").upper(),
+        load=fmean(loads) if loads else None,
+        free=fmean(free) if free else None,
+        servers=len(servers),
+        servers_with_room=sum(load < ROOM_BELOW for load in loads) if loads else None,
+        users=int(sum(_number(server, "users") or 0 for server in servers)),
+    )
+
+
+def _text(server: dict, key: str) -> str:
+    return str(server.get(key) or "").strip()
+
+
+def _number(server: dict, key: str) -> float | None:
+    value = server.get(key)
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def _addresses(server: dict) -> set[str]:
+    """A server's entry addresses. AirVPN calls them ip_v4_in1, ip_v4_in2, and so on."""
+    return {str(value) for key, value in server.items() if key.startswith(("ip_v4_in", "ip_v6_in")) and value}
 
 
 def load_locations(settings: Settings) -> list[Location]:
@@ -208,34 +256,18 @@ def load_locations(settings: Settings) -> list[Location]:
     connect to servers that are gone. Both leave the VPN down.
     """
     payload = fetch_status(settings.airvpn_status_url, settings.location_fetch_timeout)
-    locations = parse_locations(payload, settings.regions)
+    every = parse_locations(payload, settings.regions)
     try:
         known = gluetun_servers(settings)
     except DockerError as exc:
         log.warning("Offering every AirVPN city, because Gluetun's list could not be read: %s", exc.message)
-        return locations
-    in_service = _addresses(payload)
-    offered = []
-    for place in locations:
-        addresses = known.get((place.country.casefold(), place.city.casefold()), set())
-        # Without addresses in AirVPN's answer, knowing the city has to do.
-        if addresses & in_service or (addresses and not in_service):
-            offered.append(place)
-    left_out = [place.label for place in locations if place not in offered]
+        return every
+    offered = parse_locations(payload, settings.regions, known)
+    cities = {(place.country, place.city) for place in offered}
+    left_out = [place.label for place in every if (place.country, place.city) not in cities]
     if left_out:
         log.info("Not offered, because this Gluetun has no server there that still exists: %s", ", ".join(left_out))
     return offered
-
-
-def _addresses(payload: dict) -> set[str]:
-    """The entry addresses of every working server. AirVPN calls them ip_v4_in1, ip_v4_in2, and so on."""
-    return {
-        str(value)
-        for server in payload["servers"]
-        if isinstance(server, dict) and str(server.get("health", "")).casefold() == "ok"
-        for key, value in server.items()
-        if key.startswith(("ip_v4_in", "ip_v6_in")) and value
-    }
 
 
 def fetch_status(url: str, timeout: float) -> dict:

@@ -172,6 +172,7 @@ class AutoFix:
         self._checked_at = 0.0
         self._asked_trackers_at = 0.0
         self._status = "Checking…"
+        self._healthy = False
         self._load()
 
     @property
@@ -188,17 +189,29 @@ class AutoFix:
             return "Needs a qBittorrent API key. The README says how to add one."
         return self._status if self.enabled else "Off"
 
+    @property
+    def mood(self) -> str:
+        """Which icon goes next to the status."""
+        if self._clogged_since is not None:
+            return "bad"
+        return "ok" if self._healthy else "wait"
+
     def turn(self, on: bool) -> None:
         """Turning it on starts over: nothing it did or learned before counts."""
         self._on_since = time.time() if on and self.available else None
         self._unshared = {}
         self._clogged_since = None
         self._watching_since = None
+        self._healthy = False
         self._status = "Checking…"
         self._save()
 
     def choose_cities(self, shortlist: list[City]) -> None:
         self.shortlist = shortlist
+        self._save()
+
+    def allow_city(self, city: City, allowed: bool) -> None:
+        self.shortlist = [other for other in self.shortlist if other != city] + ([city] if allowed else [])
         self._save()
 
     def note_manual_switch(self, country: str, city: str, connected: bool) -> None:
@@ -219,6 +232,7 @@ class AutoFix:
             except Exception:
                 # A bug in one check must not end the checking.
                 log.exception("Auto-fix check failed")
+                self._healthy = False
                 self._status = "The last check failed. The server log has the details."
             await asyncio.sleep(self._settings.autofix_check_seconds)
 
@@ -252,6 +266,7 @@ class AutoFix:
                 self._asked_trackers_at = now
         except QbittorrentError as exc:
             self._watching_since = None
+            self._healthy = False
             self._status = exc.message
             if isinstance(exc, QbittorrentDownError) and self._return_to is not None:
                 await self._retry_return(self._return_to)
@@ -259,6 +274,7 @@ class AutoFix:
         if self._on_since != on_since or self._gate.busy:
             return
 
+        self._healthy = reading.health is Health.HEALTHY
         if self._watching_since is None:
             self._watching_since = now
         if self._return_to is not None:

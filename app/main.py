@@ -1,14 +1,15 @@
 """HTTP routes. This is the controller layer.
 
-Pages are server-rendered HTML. A short script in the browser calls the
-same POST the form would send, so the page can show "Switching…" without
-a full reload. With JavaScript disabled the form still works.
+Pages are server-rendered HTML. The script in the browser draws the map and
+calls the same POSTs the forms would send, so the page can show "Switching…"
+without a full reload. With JavaScript disabled the forms still work.
 
 Routes:
 - GET  /login     sign-in form
 - POST /login     check the password, set a signed session cookie
 - POST /logout    clear the session
-- GET  /          the location list
+- GET  /          the map and the city list
+- GET  /settings  the page's colours, and sign out
 - POST /switch    move the VPN
 - GET  /status    current exit IP and, when no city is saved, the auto-picked place
 - GET  /autofix   what auto-fix is doing now
@@ -19,6 +20,7 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -36,7 +38,7 @@ from app.autofix import AutoFix, Event, Kind, Outcome
 from app.config import Settings
 from app.errors import AppError, SwitchBusyError
 from app.ipcheck import ExitStatus, fetch_exit_info, resolve_exit
-from app.locations import LocationCache, same_place
+from app.locations import ROOM_BELOW, Location, LocationCache, same_place
 from app.switcher import DisplayLocation, SwitchGate, SwitchOutcome, choose_display, perform_switch, read_current
 
 # Long enough for one control-server call or a couple of proxy tries.
@@ -48,7 +50,27 @@ _PAGE_EXIT_WAIT = 4.0
 log = logging.getLogger(__name__)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = PACKAGE_DIR / "static"
+
+
+def _static_url() -> str:
+    """A path that changes with the files, so a new page never gets an old script from the browser's cache."""
+    digest = hashlib.sha256()
+    for path in sorted(STATIC_DIR.iterdir()):
+        digest.update(path.read_bytes())
+    return f"/static/{digest.hexdigest()[:10]}"
+
+
+STATIC_URL = _static_url()
+
+
+def _speed(gigabits: float) -> str:
+    return f"{gigabits:.0f}" if gigabits >= 9.95 else f"{gigabits:.1f}"
+
+
 templates = Jinja2Templates(directory=PACKAGE_DIR / "templates")
+templates.env.globals["static"] = STATIC_URL
+templates.env.filters["speed"] = _speed
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -87,7 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         https_only=settings.secure_cookie,
         path="/",
     )
-    app.mount("/static", StaticFiles(directory=PACKAGE_DIR / "static"), name="static")
+    app.mount(STATIC_URL, StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/login")
     def login_form(request: Request) -> Response:
@@ -134,6 +156,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not _authenticated(request):
             return _redirect("/login")
         return _index_page(request)
+
+    @app.get("/settings")
+    def settings_page(request: Request) -> Response:
+        if not _authenticated(request):
+            return _redirect("/login")
+        return _page(request, "settings.html", {})
 
     @app.get("/status")
     async def status(request: Request) -> JSONResponse:
@@ -196,16 +224,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def autofix_status(request: Request) -> JSONResponse:
         if not _authenticated(request):
             return JSONResponse({"ok": False, "detail": "Login required."}, status_code=401)
-        autofix: AutoFix = request.app.state.autofix
-        return JSONResponse({"ok": True, "status": autofix.status, "latest": _latest(autofix)})
+        return JSONResponse(_autofix_state(request.app))
 
     @app.post("/autofix")
     async def autofix_turn(request: Request, csrf_token: str = Form(""), on: bool = Form(False)) -> Response:
-        if not _authenticated(request):
-            return _redirect("/login")
-        if csrf_matches(_csrf(request), csrf_token):
-            request.app.state.autofix.turn(on)
-        return _redirect("/")
+        refused = _refuse_autofix_change(request, csrf_token)
+        if refused:
+            return refused
+        request.app.state.autofix.turn(on)
+        return _autofix_changed(request)
 
     @app.post("/autofix/cities")
     async def autofix_cities(
@@ -213,14 +240,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         csrf_token: str = Form(""),
         city: list[str] = Form([]),
     ) -> Response:
-        if not _authenticated(request):
-            return _redirect("/login")
-        if csrf_matches(_csrf(request), csrf_token):
-            # "Latvia|Riga" from a checkbox. A city that is not in AirVPN's
-            # list is never switched to, so an odd value here does nothing.
-            pairs = [value.partition("|") for value in city]
-            request.app.state.autofix.choose_cities([(country, name) for country, _, name in pairs if country and name])
-        return _redirect("/")
+        refused = _refuse_autofix_change(request, csrf_token)
+        if refused:
+            return refused
+        request.app.state.autofix.choose_cities(_ticked(city))
+        return _autofix_changed(request)
+
+    @app.post("/autofix/city")
+    async def autofix_city(
+        request: Request,
+        csrf_token: str = Form(""),
+        city: str = Form(""),
+        allowed: bool = Form(False),
+    ) -> Response:
+        """One tick. The whole list would undo ticks made on another device."""
+        refused = _refuse_autofix_change(request, csrf_token)
+        if refused:
+            return refused
+        for chosen in _ticked([city]):
+            request.app.state.autofix.allow_city(chosen, allowed)
+        return _autofix_changed(request)
 
     return app
 
@@ -235,23 +274,75 @@ async def _run_autofix(app: FastAPI) -> AsyncIterator[None]:
         await checks
 
 
+def _ticked(values: list[str]) -> list[tuple[str, str]]:
+    """Read "Latvia|Riga" from a checkbox.
+
+    A city that is not in AirVPN's list is never switched to, so an odd
+    value here does nothing.
+    """
+    pairs = [value.partition("|") for value in values]
+    return [(country, name) for country, _, name in pairs if country and name]
+
+
+def _refuse_autofix_change(request: Request, csrf_token: str) -> Response | None:
+    if not _authenticated(request):
+        if _wants_json(request):
+            return JSONResponse({"ok": False, "detail": "Login required."}, status_code=401)
+        return _redirect("/login")
+    if not csrf_matches(_csrf(request), csrf_token):
+        if _wants_json(request):
+            detail = "The form expired. Reload the page and try again."
+            return JSONResponse({"ok": False, "detail": detail}, status_code=403)
+        return _redirect("/")
+    return None
+
+
+def _autofix_changed(request: Request) -> Response:
+    return JSONResponse(_autofix_state(request.app)) if _wants_json(request) else _redirect("/")
+
+
+def _autofix_state(app: FastAPI) -> dict:
+    autofix: AutoFix = app.state.autofix
+    return {
+        "ok": True,
+        "on": autofix.enabled,
+        "status": autofix.status,
+        "mood": autofix.mood,
+        "plan": _autofix_plan(app),
+        "cities": ["|".join(city) for city in autofix.shortlist],
+        "latest": _latest(autofix),
+    }
+
+
+def _autofix_plan(app: FastAPI) -> str:
+    minutes = round(app.state.settings.autofix_stuck_seconds / 60)
+    first = f"When downloads can't reach anyone for {minutes} minutes, it restarts qBittorrent."
+    match len(app.state.autofix.shortlist):
+        case 0:
+            return f"{first} Tick cities in the list, and it can also switch to one of them."
+        case 1:
+            return f"{first} If that doesn't help, it switches to the city you ticked."
+        case count:
+            return f"{first} If that doesn't help, it switches to the least busy of the {count} cities you ticked."
+
+
 def _switch_response(request: Request, outcome: SwitchOutcome) -> Response:
     if _wants_json(request):
         return JSONResponse(outcome.as_dict(), status_code=outcome.status_code)
-    kind = "error" if not outcome.ok else "warn" if outcome.detail and not outcome.unchanged else "info"
+    kind = "error" if not outcome.ok else "warn" if outcome.detail and not outcome.unchanged else "ok"
     banner = outcome.detail
     if outcome.ok and outcome.exit_ip:
         place = outcome.exit_label or outcome.label
         extra = f"Exit {outcome.exit_ip}" + (f" · {place}" if place else "")
         banner = f"{banner} {extra}".strip() if banner else extra
-        kind = "warn" if outcome.detail else "info"
+        kind = "warn" if outcome.detail else "ok"
     return _index_page(request, banner=banner, banner_kind=kind, status_code=outcome.status_code if not outcome.ok else 200)
 
 
 def _index_page(
     request: Request,
     banner: str | None = None,
-    banner_kind: str = "info",
+    banner_kind: str = "ok",
     status_code: int = 200,
 ) -> Response:
     settings: Settings = request.app.state.settings
@@ -278,61 +369,44 @@ def _index_page(
     elif banner is None and current.warning:
         banner, banner_kind = current.warning, "warn"
 
-    groups: list[dict] = []
-    by_country: dict[str, dict] = {}
-    for location in locations:
-        key = location.country.casefold()
-        if key not in by_country:
-            by_country[key] = {"country": location.country, "rows": []}
-            groups.append(by_country[key])
-        selected = display.matched and same_place(
-            location.country, location.city, display.country, display.city
-        )
-        by_country[key]["rows"].append(
-            {
-                "country": location.country,
-                "city": location.city,
-                "label": location.label,
-                "selected": selected,
-            }
-        )
-
-    if settings.regions:
-        region_label = "Locations in " + ", ".join(sorted(name.title() for name in settings.regions))
-    else:
-        region_label = "Locations in every region"
-
     autofix: AutoFix = request.app.state.autofix
-    listed = [(location.country, location.city) for location in locations]
-    # A ticked city whose servers are all down is missing from the list.
-    # Keep showing it, or the next save would drop it.
-    missing = [city for city in autofix.shortlist if city not in listed]
-    picks = [
-        {"country": country, "city": city, "checked": (country, city) in autofix.shortlist}
-        for country, city in [*missing, *listed]
+    cities = [
+        {
+            "at": location,
+            "here": display.matched and same_place(location.country, location.city, display.country, display.city),
+            "ticked": (location.country, location.city) in autofix.shortlist,
+        }
+        for location in sorted(locations, key=_least_busy_first)
     ]
-
-    response = templates.TemplateResponse(
+    listed = [(location.country, location.city) for location in locations]
+    regions = ", ".join(sorted(name.title() for name in settings.regions))
+    return _page(
         request,
         "index.html",
         {
-            "csrf_token": _ensure_csrf(request),
-            "groups": groups,
-            "place": display.heading,
-            "place_note": display.note,
+            "display": display,
             "exit_line": _exit_line(observed),
             "banner": banner,
             "banner_kind": banner_kind,
-            "region_label": region_label,
+            "heading": f"Cities in {regions}" if regions else "Cities",
+            "cities": cities,
+            "here": next((city["at"] for city in cities if city["here"]), None),
+            "room_below": ROOM_BELOW,
+            "fastest": max((location.free or 0 for location in locations), default=0),
             "autofix": autofix,
-            "stuck_minutes": round(settings.autofix_stuck_seconds / 60),
-            "picks": picks,
+            "plan": _autofix_plan(request.app),
+            # A ticked city whose servers are all down is missing from the
+            # list. The form still sends it, or the next save would drop it.
+            "ticked_elsewhere": [city for city in autofix.shortlist if city not in listed],
             "latest": _latest(autofix),
             "history": [_history_line(event) for event in reversed(autofix.events[-10:])],
         },
         status_code=status_code,
     )
-    return _no_store(response)
+
+
+def _least_busy_first(location: Location) -> tuple[bool, float, str]:
+    return location.load is None, location.load or 0, location.label
 
 
 def _latest(autofix: AutoFix) -> str:
@@ -358,8 +432,11 @@ def _history_line(event: Event) -> dict:
         Kind.SWITCH: f"Switched to {city}",
         Kind.MANUAL: f"You switched to {city}",
     }[event.kind]
+    at = datetime.fromtimestamp(event.at)
     return {
-        "when": datetime.fromtimestamp(event.at).strftime("%-d %b %H:%M"),
+        "time": at.strftime("%H:%M"),
+        "day": "" if at.date() == datetime.now().date() else at.strftime("%-d %b"),
+        "outcome": event.outcome,
         "what": what,
         "result": event.note or _OUTCOME_TEXT.get(event.outcome, "Failed."),
     }
@@ -411,13 +488,12 @@ def _exit_line(observed: ExitStatus | None) -> str | None:
 
 
 def _login_page(request: Request, *, error: str | None, status_code: int) -> Response:
-    response = templates.TemplateResponse(
-        request,
-        "login.html",
-        {"csrf_token": _ensure_csrf(request), "error": error},
-        status_code=status_code,
-    )
-    return _no_store(response)
+    return _page(request, "login.html", {"error": error}, status_code=status_code)
+
+
+def _page(request: Request, name: str, context: dict, *, status_code: int = 200) -> Response:
+    context = {"csrf_token": _ensure_csrf(request), **context}
+    return _no_store(templates.TemplateResponse(request, name, context, status_code=status_code))
 
 
 def _ensure_csrf(request: Request) -> str:

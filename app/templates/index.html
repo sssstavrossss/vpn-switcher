@@ -1,90 +1,158 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex">
-  <title>VPN switcher</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%230f6b4c'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css">
-</head>
-<body>
-  <header class="top">
-    <div>
-      <p class="eyebrow">VPN switcher</p>
-      <h1 id="place">{{ place }}</h1>
-      <p id="place-note" class="place-note"{% if not place_note %} hidden{% endif %}>{{ place_note or "" }}</p>
-      <p id="exit" class="muted">{{ exit_line or "Checking exit IP…" }}</p>
-    </div>
-    <form method="post" action="/logout">
+{% extends "base.html" %}
+{% from "icons.html" import icon, flag %}
+{% block head %}<script type="module" src="{{ static }}/app.js"></script>{% endblock %}
+{% macro load(at) %}{% if at.load is not none %}{{ "%.0f" | format(at.load) }}%{% else %}Unknown{% endif %}{% endmacro %}
+{% macro free(at) %}{% if at.free is not none %}{{ at.free | speed }}<span class="unit"> Gbit/s</span>{% else %}Unknown{% endif %}{% endmacro %}
+{% macro room(at) %}{% if at.servers_with_room is not none %}{{ at.servers_with_room }} of {{ at.servers }}{% else %}Unknown{% endif %}{% endmacro %}
+{% macro notice(id, kind, text, hidden) %}
+<p id="{{ id }}" class="notice" role="status" data-kind="{{ kind }}"{% if hidden %} hidden{% endif %}>{% for name in ("check", "alert", "wait", "busy") %}{{ icon(name) }}{% endfor %}<span>{{ text }}</span></p>
+{% endmacro %}
+{% macro row(city) %}
+{% set at = city.at %}
+<tr data-country="{{ at.country }}" data-city="{{ at.city }}" data-label="{{ at.label }}" data-code="{{ at.country_code | lower }}" data-load="{{ at.load if at.load is not none }}" data-free="{{ at.free if at.free is not none }}" data-room="{{ at.servers_with_room if at.servers_with_room is not none }}" data-servers="{{ at.servers }}" data-users="{{ at.users }}"{% if city.here %} aria-current="true"{% endif %}>
+  <td class="who"><span class="pick">{{ flag(at.country_code) }}<span class="names"><b>{{ at.label }}</b> <span class="country">{{ at.country }}</span> <span class="here">You're here</span></span></span></td>
+  <td class="load"><span class="bar{% if at.load and at.load > 100 %} over{% endif %}"><i style="width:{{ [at.load or 0, 100] | min | round }}%"></i></span><span class="value">{{ load(at) }}</span></td>
+  <td class="free"><span class="bar"><i style="width:{{ ((at.free or 0) / fastest * 100) | round if fastest else 0 }}%"></i></span><span class="value">{{ free(at) }}</span></td>
+  <td class="room"><span class="bar"><i style="width:{{ ((at.servers_with_room or 0) / at.servers * 100) | round }}%"></i></span>{% if at.servers_with_room is not none and at.servers <= 12 %}<span class="servers" aria-hidden="true">{% for _ in range(at.servers) %}<i{% if loop.index <= at.servers_with_room %} class="roomy"{% endif %}></i>{% endfor %}</span>{% endif %}<span class="value">{{ room(at) }}</span></td>
+  <td class="users"><span class="value">{{ "{:,}".format(at.users) }}</span></td>
+  {% if autofix.available %}
+  <td class="tick"><label class="box"><input type="checkbox" form="picks" name="city" autocomplete="off" value="{{ at.country }}|{{ at.city }}" aria-label="Auto-fix may use {{ at.label }}"{% if city.ticked %} checked{% endif %}>{{ icon("check") }}</label></td>
+  {% endif %}
+  <td class="go">
+    <form class="switch" method="post" action="/switch">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="text">Sign out</button>
+      <input type="hidden" name="country" value="{{ at.country }}">
+      <input type="hidden" name="city" value="{{ at.city }}">
+      <button type="submit" class="button small" aria-label="Switch to {{ at.label }}">Switch</button>
     </form>
-  </header>
-
-  <p id="banner" class="banner {{ banner_kind }}" role="status"{% if not banner %} hidden{% endif %}>{{ banner or "" }}</p>
-  <noscript><p class="muted note">JavaScript is off, so choosing a location reloads the page.</p></noscript>
-
-  <section id="autofix" class="card" data-latest="{{ latest }}">
-    <form class="card-head" method="post" action="/autofix">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <span class="here">You're here</span>
+  </td>
+</tr>
+{% endmacro %}
+{% macro event(line) %}
+<li class="{{ line.outcome }}"><span class="when">{{ line.time }}{% if line.day %}<br>{{ line.day }}{% endif %}</span><span><b>{{ line.what }}</b><br>{{ line.result }}</span></li>
+{% endmacro %}
+{% block body %}
+<header class="top">
+  <span class="mark">{{ icon("globe") }}</span>
+  <p>VPN switcher</p>
+  <a class="round" href="/settings" aria-label="Settings">{{ icon("settings") }}</a>
+</header>
+<main class="stage">
+  <section class="card now">
+    <div class="who">
+      <span id="flag">{% if here %}{{ flag(here.country_code) }}{% endif %}</span>
       <div>
-        <p class="eyebrow">Auto-fix</p>
-        <p id="autofix-status" role="status">{{ autofix.status }}</p>
+        <h1 id="place">{{ display.label if display.label and display.country else display.heading }}</h1>
+        <p id="country">{{ display.country if display.label }}</p>
       </div>
-      {% if autofix.available %}
-      <button type="submit" name="on" value="{{ 'false' if autofix.enabled else 'true' }}" class="{{ 'quiet' if autofix.enabled else 'primary' }}">{{ "Turn off" if autofix.enabled else "Turn on" }}</button>
-      {% endif %}
-    </form>
-    {% if autofix.available %}
-    <p class="muted small">When downloads can't reach anyone for {{ stuck_minutes }} minutes, it restarts qBittorrent. If that doesn't help, it moves to the least busy city you ticked.</p>
-    {% if groups %}
-    <details>
-      <summary>Cities it may use ({{ autofix.shortlist | length }})</summary>
-      <form method="post" action="/autofix/cities">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        {% for pick in picks %}
-        <label class="pick"><input type="checkbox" name="city" value="{{ pick.country }}|{{ pick.city }}"{% if pick.checked %} checked{% endif %}> {{ pick.city }}, {{ pick.country }}</label>
-        {% endfor %}
-        <button type="submit" class="primary">Save cities</button>
-      </form>
-    </details>
-    {% endif %}
-    {% endif %}
-    {% if history %}
-    <details>
-      <summary>History</summary>
-      <ul class="history">
-        {% for line in history %}
-        <li><span class="muted">{{ line.when }}</span> {{ line.what }}. {{ line.result }}</li>
-        {% endfor %}
-      </ul>
-    </details>
-    {% endif %}
+    </div>
+    {{ notice("banner", banner_kind, banner or "", not banner) }}
+    <noscript><p class="muted">JavaScript is off, so there is no map, and switching reloads the page.</p></noscript>
+    <p id="place-note" class="muted"{% if not display.note %} hidden{% endif %}>{{ display.note or "" }}</p>
+    {{ notice("autofix-status", autofix.mood, autofix.status, not autofix.enabled) }}
+    <dl id="numbers"{% if not here %} hidden{% endif %}>
+      <div><dt>How busy</dt><dd class="load">{{ load(here) if here }}</dd></div>
+      <div><dt>Free speed</dt><dd class="free">{{ free(here) if here }}</dd></div>
+      <div><dt>With room</dt><dd class="room">{{ room(here) if here }}</dd></div>
+    </dl>
+    <p id="exit" class="muted">{{ exit_line or "" }}</p>
   </section>
 
-  <main id="locations">
-    <p class="eyebrow">{{ region_label }}</p>
-    {% if not groups %}
+  <section id="autofix" class="card" data-latest="{{ latest }}">
+    <form method="post" action="/autofix">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <h2 id="autofix-name">Auto-fix</h2>
+      {% if autofix.available %}
+      <button type="submit" class="toggle" name="on" value="{{ 'false' if autofix.enabled else 'true' }}" role="switch" aria-checked="{{ 'true' if autofix.enabled else 'false' }}" aria-labelledby="autofix-name"></button>
+      {% endif %}
+    </form>
+    <p id="plan" class="muted">{{ plan if autofix.available else autofix.status }}</p>
+    {% if history %}
+    <ol class="history">{% for line in history[:2] %}{{ event(line) }}{% endfor %}</ol>
+    {% if history[2:] %}
+    <details>
+      <summary>Earlier</summary>
+      <ol class="history">{% for line in history[2:] %}{{ event(line) }}{% endfor %}</ol>
+    </details>
+    {% endif %}
+    {% endif %}
+    <form id="picks" method="post" action="/autofix/cities">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% for country, city in ticked_elsewhere %}
+      <input type="hidden" name="city" value="{{ country }}|{{ city }}">
+      {% endfor %}
+    </form>
+  </section>
+
+  <section id="compare" class="card" aria-labelledby="compare-place" hidden>
+    <div class="who">
+      <span id="compare-flag"></span>
+      <div>
+        <h2 id="compare-place" tabindex="-1"></h2>
+        <p id="compare-country"></p>
+      </div>
+      <button type="button" class="round" id="compare-close" aria-label="Close">{{ icon("close") }}</button>
+    </div>
+    <table>
+      <thead><tr><td></td><th scope="col" class="was">Now</th><th scope="col" id="compare-name"></th></tr></thead>
+      <tbody>
+        <tr class="load"><th scope="row">How busy</th><td class="was"></td><td class="new"></td></tr>
+        <tr class="free"><th scope="row">Free speed</th><td class="was"></td><td class="new"></td></tr>
+        <tr class="room"><th scope="row">Servers with room</th><td class="was"></td><td class="new"></td></tr>
+      </tbody>
+    </table>
+    {% if autofix.available %}
+    <label class="box"><input type="checkbox" id="compare-tick">{{ icon("check") }}Auto-fix may use it</label>
+    {% endif %}
+    <button type="button" class="button primary" id="compare-go"></button>
+  </section>
+
+  {% if cities %}
+  <div id="metric" class="segments" role="group" aria-label="Shade and sort by">
+    <button type="button" value="load" aria-pressed="true">How busy</button>
+    <button type="button" value="free" aria-pressed="false">Free speed</button>
+    <button type="button" value="room" aria-pressed="false">With room</button>
+  </div>
+
+  <figure id="map">
+    <div class="europe"></div>
+    <figcaption>
+      <ul>
+        <li class="shades">Countries <span id="shade-worst"></span><i data-level="0"></i><i data-level="1"></i><i data-level="2"></i><i data-level="3"></i><span id="shade-best"></span></li>
+        <li data-slice="0">Not busy</li>
+        <li data-slice="1">Free speed</li>
+        <li data-slice="2">Servers with room</li>
+        <li class="you">You're here</li>
+      </ul>
+    </figcaption>
+  </figure>
+  {% endif %}
+
+  <section id="cities" class="card">
+    <h2>{{ heading }}</h2>
+    {% if cities %}
+    <table data-metric="load">
+      <thead>
+        <tr>
+          <th scope="col" class="who">City</th>
+          <th scope="col" class="load" aria-sort="ascending">How busy</th>
+          <th scope="col" class="free">Free speed, Gbit/s</th>
+          <th scope="col" class="room">Servers with room</th>
+          <th scope="col" class="users">People online</th>
+          {% if autofix.available %}<th scope="col" class="tick">Auto-fix</th>{% endif %}
+          <td class="go"></td>
+        </tr>
+      </thead>
+      <tbody>{% for city in cities %}{{ row(city) }}{% endfor %}</tbody>
+    </table>
+    <p class="muted">Free speed is what is left on each server, on average. A server has room when it is under {{ room_below }}% busy.</p>
+    {% if autofix.available %}
+    <button type="submit" form="picks" class="button without-script">Save the Auto-fix ticks</button>
+    {% endif %}
+    {% else %}
     <p class="muted">No locations to show.</p>
     {% endif %}
-    {% for group in groups %}
-    <section>
-      <h2>{{ group.country }}</h2>
-      {% for row in group.rows %}
-      <form class="loc-form{% if row.selected %} on{% endif %}" method="post" action="/switch" data-country="{{ row.country }}" data-city="{{ row.city }}" data-label="{{ row.label }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="country" value="{{ row.country }}">
-        <input type="hidden" name="city" value="{{ row.city }}">
-        <button type="submit" aria-pressed="{{ 'true' if row.selected else 'false' }}">
-          <span class="mark" aria-hidden="true"></span>
-          <span class="name">{{ row.label }}</span>
-        </button>
-      </form>
-      {% endfor %}
-    </section>
-    {% endfor %}
-  </main>
-  <script src="/static/app.js"></script>
-</body>
-</html>
+  </section>
+</main>
+{% endblock %}
