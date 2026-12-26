@@ -53,7 +53,8 @@ export async function createMap(figure, cities, onPick) {
   function shade(metric) {
     const { level, score, worst, best } = METRICS[metric];
     for (const [path, inside] of countries) {
-      path.dataset.level = level(combined(inside));
+      // Without a number, the country keeps the colour of plain land.
+      path.dataset.level = level(combined(inside)) ?? "";
       path.onclick = () => onPick(inside.reduce((a, b) => (score(b) > score(a) ? b : a)));
     }
     figure.querySelector("#shade-worst").textContent = worst;

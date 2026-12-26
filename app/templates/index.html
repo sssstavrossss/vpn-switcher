@@ -3,20 +3,20 @@
 {% block head %}<script type="module" src="{{ static }}/app.js"></script>{% endblock %}
 {% macro load(at) %}{% if at.load is not none %}{{ "%.0f" | format(at.load) }}%{% else %}Unknown{% endif %}{% endmacro %}
 {% macro free(at) %}{% if at.free is not none %}{{ at.free | speed }}<span class="unit"> Gbit/s</span>{% else %}Unknown{% endif %}{% endmacro %}
-{% macro room(at) %}{{ at.servers_with_room }} of {{ at.servers }}{% endmacro %}
+{% macro room(at) %}{% if at.servers_with_room is not none %}{{ at.servers_with_room }} of {{ at.servers }}{% else %}Unknown{% endif %}{% endmacro %}
 {% macro notice(id, kind, text, hidden) %}
 <p id="{{ id }}" class="notice" role="status" data-kind="{{ kind }}"{% if hidden %} hidden{% endif %}>{% for name in ("check", "alert", "wait", "busy") %}{{ icon(name) }}{% endfor %}<span>{{ text }}</span></p>
 {% endmacro %}
 {% macro row(city) %}
 {% set at = city.at %}
-<tr data-country="{{ at.country }}" data-city="{{ at.city }}" data-label="{{ at.label }}" data-code="{{ at.country_code | lower }}" data-load="{{ at.load if at.load is not none }}" data-free="{{ at.free if at.free is not none }}" data-room="{{ at.servers_with_room }}" data-servers="{{ at.servers }}" data-users="{{ at.users }}"{% if city.here %} aria-current="true"{% endif %}>
+<tr data-country="{{ at.country }}" data-city="{{ at.city }}" data-label="{{ at.label }}" data-code="{{ at.country_code | lower }}" data-load="{{ at.load if at.load is not none }}" data-free="{{ at.free if at.free is not none }}" data-room="{{ at.servers_with_room if at.servers_with_room is not none }}" data-servers="{{ at.servers }}" data-users="{{ at.users }}"{% if city.here %} aria-current="true"{% endif %}>
   <td class="who"><span class="pick">{{ flag(at.country_code) }}<span class="names"><b>{{ at.label }}</b> <span class="country">{{ at.country }}</span> <span class="here">You're here</span></span></span></td>
   <td class="load"><span class="bar{% if at.load and at.load > 100 %} over{% endif %}"><i style="width:{{ [at.load or 0, 100] | min | round }}%"></i></span><span class="value">{{ load(at) }}</span></td>
   <td class="free"><span class="bar"><i style="width:{{ ((at.free or 0) / fastest * 100) | round if fastest else 0 }}%"></i></span><span class="value">{{ free(at) }}</span></td>
-  <td class="room"><span class="bar"><i style="width:{{ (at.servers_with_room / at.servers * 100) | round }}%"></i></span>{% if at.servers <= 12 %}<span class="servers" aria-hidden="true">{% for _ in range(at.servers) %}<i{% if loop.index <= at.servers_with_room %} class="roomy"{% endif %}></i>{% endfor %}</span>{% endif %}<span class="value">{{ room(at) }}</span></td>
+  <td class="room"><span class="bar"><i style="width:{{ ((at.servers_with_room or 0) / at.servers * 100) | round }}%"></i></span>{% if at.servers_with_room is not none and at.servers <= 12 %}<span class="servers" aria-hidden="true">{% for _ in range(at.servers) %}<i{% if loop.index <= at.servers_with_room %} class="roomy"{% endif %}></i>{% endfor %}</span>{% endif %}<span class="value">{{ room(at) }}</span></td>
   <td class="users"><span class="value">{{ "{:,}".format(at.users) }}</span></td>
   {% if autofix.available %}
-  <td class="tick"><label class="box"><input type="checkbox" form="picks" name="city" value="{{ at.country }}|{{ at.city }}" aria-label="Auto-fix may use {{ at.label }}"{% if city.ticked %} checked{% endif %}>{{ icon("check") }}</label></td>
+  <td class="tick"><label class="box"><input type="checkbox" form="picks" name="city" autocomplete="off" value="{{ at.country }}|{{ at.city }}" aria-label="Auto-fix may use {{ at.label }}"{% if city.ticked %} checked{% endif %}>{{ icon("check") }}</label></td>
   {% endif %}
   <td class="go">
     <form class="switch" method="post" action="/switch">

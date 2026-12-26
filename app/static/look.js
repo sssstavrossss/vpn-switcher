@@ -33,6 +33,14 @@
   }
 
   root.classList.add("js");
+  // The plain buttons come back when a script cannot load. That error does
+  // not bubble, so it is caught on the way down.
+  function showPlainButtons(event) {
+    if (event.target instanceof HTMLScriptElement) {
+      root.classList.remove("js");
+    }
+  }
+  addEventListener("error", showPlainButtons, { capture: true });
   apply();
   // The back button can bring up a page from before the choice was made.
   addEventListener("pageshow", apply);

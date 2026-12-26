@@ -20,7 +20,7 @@ The map and the list show the same three numbers for each city:
 - **Free speed:** the bandwidth that is left on each server, on average.
 - **With room:** how many of the servers are under 80% load.
 
-The numbers come from AirVPN's status list and count only the servers this Gluetun can connect to. The page reads them when it loads. They can be up to 5 minutes old (`LOCATION_CACHE_SECONDS`).
+The numbers come from AirVPN's status list and count only the servers this Gluetun can connect to. The page reads them when it loads. They can be up to 5 minutes old (`LOCATION_CACHE_SECONDS`), or older while AirVPN does not answer.
 
 On the map:
 

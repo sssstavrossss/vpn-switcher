@@ -33,7 +33,10 @@ let busy = false;
 // the change is not shown after it.
 let switches = 0;
 let edits = 0;
+let unanswered = 0;
 let saving = Promise.resolve();
+// The newest line of the auto-fix history that this page has followed.
+let followed = autofix.dataset.latest;
 
 if (table) {
   setUpList();
@@ -75,7 +78,7 @@ function readCity(row) {
     code,
     load: load === "" ? null : Number(load),
     free: free === "" ? null : Number(free),
-    room: Number(room),
+    room: room === "" ? null : Number(room),
     servers: Number(servers),
     users: Number(users),
     text: { load: text("load"), free: text("free"), room: text("room") },
@@ -123,7 +126,8 @@ function setUpList() {
     });
     tickOf(city)?.addEventListener("change", (event) => {
       showTick(city);
-      saving = saving.then(() => saveTicks(event.target));
+      const change = tickChange(event.target);
+      saving = saving.then(() => saveTick(event.target, change));
     });
   }
   for (const button of element("metric").children) {
@@ -232,16 +236,23 @@ async function loadStatus() {
   } catch {
     status = { ok: false };
   }
-  if (seen !== switches) {
+  if (seen !== switches || busy) {
     return;
   }
   if (!status.ok) {
     showExit(null, status.detail || "Couldn't read the exit IP.");
     return;
   }
-  if (status.switching && banner.hidden) {
-    showBanner("A switch is still running…", "busy");
-  } else if (status.warning && banner.hidden) {
+  if (banner.dataset.kind === "busy") {
+    banner.hidden = true;
+  }
+  if (status.switching) {
+    setTimeout(loadStatus, 5000);
+    if (banner.hidden) {
+      showBanner("A switch is still running…", "busy");
+    }
+  }
+  if (status.warning && banner.hidden) {
     showBanner(status.warning, "warn");
   }
   // When no city is saved, only this answer knows which server Gluetun picked.
@@ -271,7 +282,7 @@ async function switchTo(city) {
   window.scrollTo({ top: 0 });
 
   try {
-    const result = await send(form);
+    const result = await send("/switch", formOf(form));
     if (result.ok || result.env_updated) {
       setHere(city);
       showPlace(city.label, city.country);
@@ -329,7 +340,7 @@ function setUpAutofix() {
   toggle?.form.addEventListener("submit", async (event) => {
     event.preventDefault();
     // A disabled button is left out of a form, so the form is read first.
-    const change = changeAutofix(toggle.form);
+    const change = changeAutofix("/autofix", formOf(toggle.form));
     toggle.disabled = true;
     try {
       await change;
@@ -352,9 +363,17 @@ function showTick(city) {
   }
 }
 
-async function saveTicks(tick) {
+function tickChange(tick) {
+  const change = new FormData();
+  change.set("csrf_token", picks.elements.csrf_token.value);
+  change.set("city", tick.value);
+  change.set("allowed", tick.checked);
+  return change;
+}
+
+async function saveTick(tick, change) {
   try {
-    await changeAutofix(picks);
+    await changeAutofix("/autofix/city", change);
   } catch {
     tick.checked = !tick.checked;
     if (picked) {
@@ -364,19 +383,24 @@ async function saveTicks(tick) {
   }
 }
 
-async function changeAutofix(form) {
+async function changeAutofix(url, form) {
   edits += 1;
-  const state = await send(form);
-  if (!state.ok) {
-    throw new Error(state.detail);
+  unanswered += 1;
+  try {
+    const state = await send(url, form);
+    if (!state.ok) {
+      throw new Error(state.detail);
+    }
+    showAutofix(state);
+  } finally {
+    unanswered -= 1;
   }
-  showAutofix(state);
 }
 
 // Auto-fix works while the page is just sitting there. A new line in its
 // history can mean a new city, so the page reloads to show both.
 async function loadAutofix() {
-  if (busy || document.hidden) {
+  if (busy || unanswered || document.hidden) {
     return;
   }
   const seen = edits;
@@ -391,10 +415,22 @@ async function loadAutofix() {
     return;
   }
   showAutofix(state);
+  for (const city of cities) {
+    if (tickOf(city)) {
+      tickOf(city).checked = state.cities.includes(tickOf(city).value);
+      showTick(city);
+    }
+  }
+  if (state.latest === autofix.dataset.latest || busy) {
+    return;
+  }
   const failed = !banner.hidden && banner.dataset.kind === "error";
-  const reading = picked || failed || autofix.querySelector("details[open]");
-  if (state.latest !== autofix.dataset.latest && !reading && !busy) {
+  if (!picked && !failed && !autofix.querySelector("details[open]")) {
     window.location.reload();
+  } else if (state.latest !== followed) {
+    // A reload would close what is being read, so only the city is updated.
+    followed = state.latest;
+    loadStatus();
   }
 }
 
@@ -413,9 +449,13 @@ function showAutofix(state) {
 
 // --- Talking to the server ---
 
-function send(form) {
-  // The toggle's value is on its button, and a button only counts when it is named here.
-  return answer(form.action, { method: "POST", body: new FormData(form, form.querySelector("button")) });
+function send(url, form) {
+  return answer(url, { method: "POST", body: form });
+}
+
+// The toggle's value is on its button, and a button only counts when it is named here.
+function formOf(form) {
+  return new FormData(form, form.querySelector("button"));
 }
 
 async function answer(url, options) {

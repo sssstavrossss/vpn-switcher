@@ -243,10 +243,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         refused = _refuse_autofix_change(request, csrf_token)
         if refused:
             return refused
-        # "Latvia|Riga" from a checkbox. A city that is not in AirVPN's
-        # list is never switched to, so an odd value here does nothing.
-        pairs = [value.partition("|") for value in city]
-        request.app.state.autofix.choose_cities([(country, name) for country, _, name in pairs if country and name])
+        request.app.state.autofix.choose_cities(_ticked(city))
+        return _autofix_changed(request)
+
+    @app.post("/autofix/city")
+    async def autofix_city(
+        request: Request,
+        csrf_token: str = Form(""),
+        city: str = Form(""),
+        allowed: bool = Form(False),
+    ) -> Response:
+        """One tick. The whole list would undo ticks made on another device."""
+        refused = _refuse_autofix_change(request, csrf_token)
+        if refused:
+            return refused
+        for chosen in _ticked([city]):
+            request.app.state.autofix.allow_city(chosen, allowed)
         return _autofix_changed(request)
 
     return app
@@ -260,6 +272,16 @@ async def _run_autofix(app: FastAPI) -> AsyncIterator[None]:
     checks.cancel()
     with suppress(asyncio.CancelledError):
         await checks
+
+
+def _ticked(values: list[str]) -> list[tuple[str, str]]:
+    """Read "Latvia|Riga" from a checkbox.
+
+    A city that is not in AirVPN's list is never switched to, so an odd
+    value here does nothing.
+    """
+    pairs = [value.partition("|") for value in values]
+    return [(country, name) for country, _, name in pairs if country and name]
 
 
 def _refuse_autofix_change(request: Request, csrf_token: str) -> Response | None:
@@ -287,6 +309,7 @@ def _autofix_state(app: FastAPI) -> dict:
         "status": autofix.status,
         "mood": autofix.mood,
         "plan": _autofix_plan(app),
+        "cities": ["|".join(city) for city in autofix.shortlist],
         "latest": _latest(autofix),
     }
 

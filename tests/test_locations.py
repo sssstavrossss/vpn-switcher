@@ -207,7 +207,24 @@ def test_city_numbers_count_only_servers_gluetun_can_reach() -> None:
 def test_city_numbers_are_unknown_when_airvpn_leaves_them_out() -> None:
     [frankfurt, _] = parse_locations(SAMPLE, frozenset({"europe"}))
     assert (frankfurt.load, frankfurt.free) == (None, None)
-    assert (frankfurt.servers, frankfurt.servers_with_room) == (2, 0)
+    assert (frankfurt.servers, frankfurt.servers_with_room) == (2, None)
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), "12", None])
+def test_a_number_that_is_not_one_is_left_out(number: object) -> None:
+    server = {"country_name": "Latvia", "location": "Riga", "health": "ok"}
+    [riga] = parse_locations({"servers": [{**server, "currentload": number, "users": number}]}, frozenset())
+    assert (riga.load, riga.users) == (None, 0)
+
+
+def test_a_server_airvpn_moved_still_counts_for_the_city_gluetun_has_it_in() -> None:
+    def server(city: str, address: str, load: int) -> dict:
+        place = {"country_name": "Netherlands", "location": city, "continent": "Europe", "health": "ok"}
+        return {**place, "ip_v4_in1": address, "currentload": load}
+
+    payload = {"servers": [server("Alblasserdam", "192.0.2.1", 30), server("Amsterdam", "192.0.2.99", 90)]}
+    [amsterdam] = parse_locations(payload, frozenset(), {("netherlands", "amsterdam"): {"192.0.2.1"}})
+    assert (amsterdam.city, amsterdam.load, amsterdam.servers) == ("Amsterdam", 30, 1)
 
 
 def test_gluetun_servers_reads_the_running_container(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

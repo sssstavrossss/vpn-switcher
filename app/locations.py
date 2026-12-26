@@ -16,6 +16,7 @@ transformation below is the one in Gluetun's AirVPN updater:
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import unicodedata
@@ -56,7 +57,7 @@ class Location:
     # Average unused bandwidth of those servers, in Gbit/s.
     free: float | None = None
     servers: int = 0
-    servers_with_room: int = 0
+    servers_with_room: int | None = None
     users: int = 0
 
 
@@ -173,9 +174,9 @@ def parse_locations(
     continent. Servers Gluetun would skip (health other than "ok") are
     skipped here too, so the page does not offer a city that is down.
 
-    `known` is Gluetun's own list, by city. With it, only the servers
-    Gluetun can connect to count, both for offering a city and for its
-    numbers.
+    `known` is Gluetun's own list, by city. With it, a city is offered only
+    if one of the servers Gluetun would use there still works, and the
+    city's numbers come from those servers.
     """
     servers = payload.get("servers")
     if not isinstance(servers, list):
@@ -195,20 +196,24 @@ def parse_locations(
             continue
         if regions and _text(server, "continent").casefold() not in regions:
             continue
-        key = (country.casefold(), city.casefold())
+        by_city.setdefault((country.casefold(), city.casefold()), []).append(server)
+
+    places = []
+    for key, listed in by_city.items():
+        used = listed
         if known is not None:
             addresses = known.get(key, set())
-            if not addresses or (has_addresses and not addresses & _addresses(server)):
+            if not addresses:
                 continue
-        by_city.setdefault(key, []).append(server)
-
-    places = [_location(group) for group in by_city.values()]
+            if has_addresses:
+                used = [server for server in working if addresses & _addresses(server)]
+        if used:
+            places.append(_location(listed[0], used))
     return sorted(places, key=lambda item: (item.country.casefold(), item.label.casefold()))
 
 
-def _location(servers: list[dict]) -> Location:
-    """One city, from all of its servers."""
-    first = servers[0]
+def _location(named: dict, servers: list[dict]) -> Location:
+    """One city: its name from one server, and its numbers from all it has."""
     loads = [load for server in servers if (load := _number(server, "currentload")) is not None]
     free = [
         max(limit - used, 0) / 1000
@@ -216,15 +221,15 @@ def _location(servers: list[dict]) -> Location:
         if (limit := _number(server, "bw_max")) is not None and (used := _number(server, "bw")) is not None
     ]
     return Location(
-        country=_text(first, "country_name"),
-        city=gluetun_city(_text(first, "location")),
-        label=_text(first, "location"),
-        region=_text(first, "continent"),
-        country_code=_text(first, "country_code").upper(),
+        country=_text(named, "country_name"),
+        city=gluetun_city(_text(named, "location")),
+        label=_text(named, "location"),
+        region=_text(named, "continent"),
+        country_code=_text(named, "country_code").upper(),
         load=fmean(loads) if loads else None,
         free=fmean(free) if free else None,
         servers=len(servers),
-        servers_with_room=sum(load < ROOM_BELOW for load in loads),
+        servers_with_room=sum(load < ROOM_BELOW for load in loads) if loads else None,
         users=int(sum(_number(server, "users") or 0 for server in servers)),
     )
 
@@ -235,7 +240,7 @@ def _text(server: dict, key: str) -> str:
 
 def _number(server: dict, key: str) -> float | None:
     value = server.get(key)
-    return value if isinstance(value, (int, float)) else None
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
 def _addresses(server: dict) -> set[str]:

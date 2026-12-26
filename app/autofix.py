@@ -210,6 +210,10 @@ class AutoFix:
         self.shortlist = shortlist
         self._save()
 
+    def allow_city(self, city: City, allowed: bool) -> None:
+        self.shortlist = [other for other in self.shortlist if other != city] + ([city] if allowed else [])
+        self._save()
+
     def note_manual_switch(self, country: str, city: str, connected: bool) -> None:
         """Someone picked a city on the page. Give it the full time to work."""
         if connected:

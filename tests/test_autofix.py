@@ -596,19 +596,37 @@ def test_the_page_turns_it_on_and_saves_cities(
 def test_the_script_gets_json_answers(tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch) -> None:
     client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
     client.headers["Accept"] = "application/json"
-    saved = client.post("/autofix/cities", data={"csrf_token": csrf, "city": "Latvia|Riga"}).json()
-    assert (saved["ok"], saved["on"]) == (True, False)
+    tick = {"csrf_token": csrf, "city": "Latvia|Riga", "allowed": "true"}
+    saved = client.post("/autofix/city", data=tick).json()
+    assert (saved["ok"], saved["on"], saved["cities"]) == (True, False, ["Latvia|Riga"])
     assert "the city you ticked" in saved["plan"]
     turned_on = client.post("/autofix", data={"csrf_token": csrf, "on": "true"}).json()
     assert (turned_on["on"], turned_on["mood"]) == (True, "wait")
 
-    for path in ("/autofix", "/autofix/cities"):
-        assert client.post(path, data={"csrf_token": "forged"}).status_code == 403
+    changes = ("/autofix", "/autofix/cities", "/autofix/city")
+    for path in changes:
+        assert client.post(path, data={**tick, "csrf_token": "forged"}).status_code == 403
     client.post("/logout", data={"csrf_token": csrf})
-    for path in ("/autofix", "/autofix/cities"):
-        assert client.post(path, data={"csrf_token": csrf}).status_code == 401
+    for path in changes:
+        assert client.post(path, data=tick).status_code == 401
     assert client.app.state.autofix.enabled is True
     assert client.app.state.autofix.shortlist == [RIGA]
+
+
+def test_one_tick_leaves_the_other_cities_alone(
+    tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
+    client.post("/autofix/cities", data={"csrf_token": csrf, "city": ["Latvia|Riga", "Germany|Frankfurt"]})
+
+    def tick(city: str, allowed: str) -> list[tuple[str, str]]:
+        client.post("/autofix/city", data={"csrf_token": csrf, "city": city, "allowed": allowed})
+        return client.app.state.autofix.shortlist
+
+    assert tick("Netherlands|Amsterdam", "true") == [RIGA, FRANKFURT, AMSTERDAM]
+    assert tick("Netherlands|Amsterdam", "true") == [RIGA, FRANKFURT, AMSTERDAM]
+    assert tick("Latvia|Riga", "false") == [FRANKFURT, AMSTERDAM]
+    assert tick("nonsense", "true") == [FRANKFURT, AMSTERDAM]
 
 
 def test_a_ticked_city_that_is_down_stays_ticked(
