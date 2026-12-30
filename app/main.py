@@ -24,7 +24,6 @@ import hashlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Form, Request
@@ -34,12 +33,13 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.auth import LoginLimiter, csrf_matches, new_csrf_token, verify_password
-from app.autofix import AutoFix, Event, Kind, Outcome
+from app.autofix import AutoFix
 from app.config import Settings
 from app.errors import AppError, SwitchBusyError
 from app.ipcheck import ExitStatus, fetch_exit_info, resolve_exit
 from app.locations import ROOM_BELOW, Location, LocationCache, same_place
 from app.switcher import DisplayLocation, SwitchGate, SwitchOutcome, choose_display, perform_switch, read_current
+from app.timeline import timeline
 
 # Long enough for one control-server call or a couple of proxy tries.
 # Short enough that a dead proxy does not hold the location list hostage.
@@ -197,6 +197,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             outcome = SwitchOutcome(ok=False, detail=exc.message, status_code=exc.status_code)
             return _switch_response(request, outcome)
         try:
+            request.app.state.autofix.history.expect_start()
             try:
                 outcome = await asyncio.to_thread(
                     perform_switch,
@@ -310,7 +311,7 @@ def _autofix_state(app: FastAPI) -> dict:
         "mood": autofix.mood,
         "plan": _autofix_plan(app),
         "cities": ["|".join(city) for city in autofix.shortlist],
-        "latest": _latest(autofix),
+        "latest": timeline(autofix)["latest"],
     }
 
 
@@ -398,8 +399,7 @@ def _index_page(
             # A ticked city whose servers are all down is missing from the
             # list. The form still sends it, or the next save would drop it.
             "ticked_elsewhere": [city for city in autofix.shortlist if city not in listed],
-            "latest": _latest(autofix),
-            "history": [_history_line(event) for event in reversed(autofix.events[-10:])],
+            "history": timeline(autofix),
         },
         status_code=status_code,
     )
@@ -407,39 +407,6 @@ def _index_page(
 
 def _least_busy_first(location: Location) -> tuple[bool, float, str]:
     return location.load is None, location.load or 0, location.label
-
-
-def _latest(autofix: AutoFix) -> str:
-    """Changes when the history does, so the page knows to reload."""
-    if not autofix.events:
-        return ""
-    event = autofix.events[-1]
-    return f"{event.at}-{event.outcome}"
-
-
-_OUTCOME_TEXT = {
-    Outcome.PENDING: "Waiting to see if it helped.",
-    Outcome.FIXED: "That fixed it.",
-    Outcome.NO_HELP: "Didn't help.",
-    Outcome.VPN_FINE: "The VPN was fine. Nobody is sharing those downloads.",
-}
-
-
-def _history_line(event: Event) -> dict:
-    city = event.city[1] if event.city else ""
-    what = {
-        Kind.RESTART: "Restarted qBittorrent",
-        Kind.SWITCH: f"Switched to {city}",
-        Kind.MANUAL: f"You switched to {city}",
-    }[event.kind]
-    at = datetime.fromtimestamp(event.at)
-    return {
-        "time": at.strftime("%H:%M"),
-        "day": "" if at.date() == datetime.now().date() else at.strftime("%-d %b"),
-        "outcome": event.outcome,
-        "what": what,
-        "result": event.note or _OUTCOME_TEXT.get(event.outcome, "Failed."),
-    }
 
 
 def _status_snapshot(app: FastAPI) -> dict:

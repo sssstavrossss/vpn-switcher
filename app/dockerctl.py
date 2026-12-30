@@ -22,6 +22,8 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from app.config import Settings
@@ -32,7 +34,14 @@ _ENV_FORMAT = "{{range .Config.Env}}{{println .}}{{end}}"
 _HEALTH_FORMAT = (
     "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.Status}}"
 )
+_STATE_FORMAT = _HEALTH_FORMAT + " {{.State.StartedAt}}"
 _INSPECT_TIMEOUT = 30.0
+
+
+@dataclass(frozen=True)
+class VpnState:
+    up: bool
+    started_at: float
 
 
 def compose_base(settings: Settings) -> list[str]:
@@ -68,22 +77,44 @@ def vpn_is_healthy(settings: Settings) -> bool:
     return health == "healthy"
 
 
+def vpn_state(settings: Settings) -> VpnState:
+    """Whether the VPN is up, and when its container last started."""
+    command = ["docker", "inspect", "--format", _STATE_FORMAT, resolve_container(settings, stopped=True)]
+    completed = run_command(command, cwd=None, timeout=_INSPECT_TIMEOUT)
+    try:
+        health, state, started_at = completed.stdout.split()
+        return VpnState(
+            up=state == "running" and health in {"healthy", "none"},
+            started_at=datetime.fromisoformat(started_at).timestamp(),
+        )
+    except ValueError as exc:
+        raise DockerError("Docker described the VPN container in a way this app cannot read.") from exc
+
+
 def restart_service(settings: Settings, service: str) -> None:
     """Restart one service in place. It keeps the VPN container's network."""
     command = compose_base(settings) + ["restart", "--no-deps", service]
     run_command(command, cwd=settings.stack_dir, timeout=settings.compose_timeout)
 
 
-def resolve_container(settings: Settings) -> str:
-    """Container name from VPN_CONTAINER, or the id compose reports for the service."""
+def resolve_container(settings: Settings, stopped: bool = False) -> str:
+    """Container name from VPN_CONTAINER, or the id compose reports for the service.
+
+    With `stopped`, a stopped container will do when none is running.
+    """
     if settings.vpn_container:
         return settings.vpn_container
-    command = compose_base(settings) + ["ps", "-q", settings.vpn_service]
-    completed = run_command(command, cwd=settings.stack_dir, timeout=_INSPECT_TIMEOUT)
-    ids = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    ids = _container_ids(settings)
+    if not ids and stopped:
+        ids = _container_ids(settings, "--all")
     if not ids:
         raise DockerError(f"No container found for service {settings.vpn_service!r}.")
     return ids[0]
+
+
+def _container_ids(settings: Settings, *options: str) -> list[str]:
+    command = compose_base(settings) + ["ps", "-q", *options, settings.vpn_service]
+    return run_command(command, cwd=settings.stack_dir, timeout=_INSPECT_TIMEOUT).stdout.split()
 
 
 def inspect_env(container: str) -> dict[str, str]:

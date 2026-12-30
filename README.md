@@ -6,7 +6,7 @@ A small self-hosted web page for changing the exit location of a [Gluetun](https
 
 Picking a city writes that country and city into the VPN stack's `.env` file and recreates the VPN container, plus any container that shares its network (`network_mode: service:<vpn>`). Gluetun's kill switch keeps traffic from leaking while the tunnel comes back.
 
-![The page on a computer: the current city, auto-fix, a map of Europe, and the list of cities](docs/page.png)
+![The page on a computer: the current city, auto-fix, a map of Europe, the history, and the list of cities](docs/page.png)
 
 <img src="docs/phone.png" alt="The same page on a phone" width="300">
 
@@ -31,6 +31,15 @@ On the map:
 Pick a city on the map or in the list to compare it with the current one before you switch. A country picks its best city. The **Switch** buttons in the list, which a computer shows, switch right away.
 
 A city in a place the map does not know has no circle, but it is still in the list. The map covers Europe. With other regions in `LOCATION_REGIONS`, the page shows the list, and the map only if some of the cities are on it.
+
+The **History** card covers the last 90 days, with one bar per day and a list of what happened:
+
+- every switch from the page, and what auto-fix tried and whether it helped,
+- downloads that were stuck for 5 minutes or more and recovered by themselves,
+- the VPN being down for 5 minutes or more,
+- the VPN container starting again without a switch, for example after the computer restarts.
+
+The app looks at the VPN container once a minute for this, also when auto-fix is off. It can only notice stuck downloads while auto-fix is on. Days before it started keeping track are marked "Not recorded".
 
 The button at the top right opens the settings: six backgrounds, six accent colours, and signing out. The colours are saved in the browser, so each device keeps its own.
 
@@ -69,7 +78,7 @@ When that lasts 10 minutes:
 
 A clog can take longer than 10 minutes to show. A tracker keeps its last status until the next announce, and each tracker sets how soon that may be. Auto-fix asks for a new one every 10 minutes while downloads have no peers.
 
-After the computer wakes up, or qBittorrent comes back, it watches afresh before it does anything. Auto-fix also does nothing while AirVPN's website is unreachable, because then the home connection is the likely problem. A city switch also interrupts everything else that uses the tunnel, such as a Tailscale exit node. The page keeps a history of what it tried and whether it helped.
+After the computer wakes up, or qBittorrent comes back, it watches afresh before it does anything. Auto-fix also does nothing while AirVPN's website is unreachable, because then the home connection is the likely problem. A city switch also interrupts everything else that uses the tunnel, such as a Tailscale exit node.
 
 To set it up, use qBittorrent 5.2 or newer:
 
@@ -77,7 +86,7 @@ To set it up, use qBittorrent 5.2 or newer:
 2. Set `QBITTORRENT_URL` (for example `http://gluetun:8080`, since qBittorrent uses Gluetun's network) and `QBITTORRENT_API_KEY` on this container.
 3. On the page, tick the cities it may use, and turn it on. A tick is saved right away.
 
-The on/off state, shortlist, history, and ignored downloads are kept in `.vpn-switcher.json` in the stack directory. The API key is not written there.
+The on/off state, shortlist, ignored downloads, and what auto-fix tried are kept in `.vpn-switcher.json` in the stack directory. The rest of the history is next to it, in `.vpn-switcher-history.json`. The API key is not written to either.
 
 ## Change this in the VPN stack
 
@@ -194,11 +203,11 @@ Run a single process. The command in the image does. A second worker would not s
 | `QBITTORRENT_URL` | empty | qBittorrent's WebUI address, for [auto-fix](#auto-fix). |
 | `QBITTORRENT_API_KEY` | empty | qBittorrent WebUI API key. Auto-fix is unavailable without it. |
 | `QBITTORRENT_SERVICE` | `qbittorrent` | Compose service that auto-fix restarts. |
-| `STATE_FILE` | `.vpn-switcher.json` | Auto-fix's saved state, relative to `STACK_DIR`. |
+| `STATE_FILE` | `.vpn-switcher.json` | Auto-fix's saved state, relative to `STACK_DIR`. The history file gets the same name with `-history` added. |
 | `AUTOFIX_CHECK_SECONDS` | `60` | Pause between checks. |
 | `AUTOFIX_STUCK_SECONDS` | `600` | How long a clog has to last before the first fix. |
 | `AUTOFIX_RECHECK_SECONDS` | `300` | How long each fix gets to work before the next one. |
-| `TZ` | `UTC` | Time zone for the times in auto-fix's history. |
+| `TZ` | `UTC` | Time zone for the times and days in the history. |
 | `SECURE_COOKIE` | `false` | Set `true` when the app is served over HTTPS. |
 | `SESSION_MAX_AGE_SECONDS` | `604800` | Session cookie lifetime (7 days). |
 | `LOGIN_MAX_ATTEMPTS` | `5` | Failed logins allowed per client address. |
@@ -239,6 +248,9 @@ The layout is the whole design. There is no framework beyond FastAPI, and no dat
 | `app/switcher.py` | One switch, start to finish, and the one-at-a-time lock. |
 | `app/qbittorrent.py` | Asks qBittorrent about peers and trackers, and decides if that is a clog. |
 | `app/autofix.py` | The auto-fix rules, the loop that applies them, and its saved state. |
+| `app/history.py` | Remembers everything else that happened to the VPN, and saves it. |
+| `app/timeline.py` | Puts both together for the History card. |
+| `app/statefile.py` | Saves state as JSON, without leaving half a file after a crash. |
 | `app/templates/` | Jinja HTML: the login page, the main page, and the settings page. |
 | `app/static/app.js` | The list, comparing, switching, and auto-fix without a reload. The forms work without it. |
 | `app/static/map.js` | Draws the map and its circles. |

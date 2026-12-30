@@ -9,10 +9,11 @@ import json
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,8 +21,9 @@ from fastapi.testclient import TestClient
 from app.auth import hash_password
 from app.autofix import Action, AutoFix, Event, Kind, Outcome, decide, untried_cities
 from app.config import Settings
-from app.dockerctl import recreate_dependents, restart_service
+from app.dockerctl import VpnState, recreate_dependents, restart_service
 from app.errors import DockerError, LocationError, QbittorrentError
+from app.history import Happened, Incident
 from app.ipcheck import ExitStatus
 from app.locations import parse_locations
 from app.main import create_app
@@ -107,14 +109,17 @@ class World:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.now = 1_000_000.0
         self.city = AMSTERDAM
+        self.vpn = VpnState(up=True, started_at=self.now - HOUR)
         self.did: list[object] = []
         self.unreachable: set[tuple[str, str]] = set()
         self.recovered = False
         self.qbit: FakeQbittorrent | None = None
+        self.mid_switch: Callable[[], None] = lambda: None
         monkeypatch.setattr("app.autofix.time.time", lambda: self.now)
         monkeypatch.setattr("app.locations.fetch_status", lambda url, timeout: SERVERS)
         monkeypatch.setattr("app.autofix.read_current", lambda settings: CurrentLocation(*self.city))
         monkeypatch.setattr("app.autofix.restart_service", lambda settings, service: self.did.append(service))
+        monkeypatch.setattr("app.autofix.vpn_state", lambda settings: self.vpn)
         monkeypatch.setattr("app.autofix.vpn_is_healthy", lambda settings: self.recovered)
         monkeypatch.setattr("app.autofix.recreate_dependents", self._recreate_dependents)
         monkeypatch.setattr("app.autofix.apply_location", self._apply)
@@ -127,6 +132,8 @@ class World:
         self.did.append((country, city))
         self.city = (country, city)
         connected = self.city not in self.unreachable
+        self.vpn = VpnState(up=connected, started_at=self.now)
+        self.mid_switch()
         if self.qbit:
             self.qbit.down = not connected
         if not connected:
@@ -135,6 +142,7 @@ class World:
     def run(self, autofix: AutoFix, minutes: float, every: float = 1) -> None:
         async def ticks() -> None:
             for _ in range(round(minutes / every)):
+                await autofix.look_at_vpn()
                 await autofix.tick()
                 self.now += every * MINUTE
 
@@ -574,6 +582,256 @@ def test_state_survives_a_restart_and_a_damaged_file_turns_it_off(
     assert AutoFix(_settings(tmp_path, qbit), SwitchGate()).enabled is False
 
 
+# --- the history -------------------------------------------------------
+
+
+def test_downloads_that_recover_alone_are_kept(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    qbit.clog()
+    world.run(autofix, 4)
+    qbit.recover()
+    world.run(autofix, 1)
+    assert autofix.history.incidents == []
+
+    qbit.clog()
+    stuck_at = world.now
+    world.run(autofix, 7)
+    qbit.recover()
+    world.run(autofix, 5)
+    assert autofix.history.incidents == [Incident(Happened.STUCK, stuck_at, stuck_at + 7 * MINUTE)]
+    assert (world.did, autofix.events) == ([], [])
+
+
+def test_a_clog_that_was_worked_on_is_told_once(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    qbit.clog()
+    world.run(autofix, 17)
+    qbit.recover()
+    world.run(autofix, 5)
+    assert [event.kind for event in autofix.events] == [Kind.RESTART, Kind.SWITCH]
+    assert autofix.history.incidents == []
+
+
+def test_a_sleeping_computer_is_not_trouble(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    qbit.clog()
+    world.vpn = replace(world.vpn, up=False)
+    world.run(autofix, 2)
+    world.now += 8 * HOUR
+    world.run(autofix, 2)
+    world.vpn = replace(world.vpn, up=True)
+    qbit.recover()
+    world.run(autofix, 5)
+    assert autofix.history.incidents == []
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_the_vpn_being_down_is_kept(tmp_path: Path, qbit: FakeQbittorrent, world: World, on: bool) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    autofix.turn(on)
+    world.run(autofix, 5)
+    down_at = world.now
+    world.vpn = replace(world.vpn, up=False)
+    world.run(autofix, 5)
+    assert autofix.history.outage is None
+    world.run(autofix, 15)
+    assert autofix.history.outage == Incident(Happened.DOWN, down_at, down_at + 19 * MINUTE)
+    # Docker starts it again to get it going. That is one story, not two.
+    world.vpn = VpnState(up=True, started_at=world.now)
+    world.run(autofix, 5)
+    assert autofix.history.incidents == [Incident(Happened.DOWN, down_at, down_at + 20 * MINUTE)]
+    assert autofix.history.outage is None
+
+
+@pytest.mark.parametrize("still_down", [True, False])
+@pytest.mark.parametrize("interruption", ["asleep", "computer restarts"])
+def test_an_outage_nobody_saw_the_end_of(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World, interruption: str, still_down: bool
+) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    down_at = world.now
+    world.vpn = replace(world.vpn, up=False)
+    world.run(autofix, 61)
+    world.now += 8 * HOUR
+    if interruption == "computer restarts":
+        autofix = AutoFix(_settings(tmp_path, qbit), SwitchGate())
+    if not still_down:
+        world.vpn = VpnState(up=True, started_at=world.now)
+    world.run(autofix, 2)
+    # Only the hour that was watched, not the eight that nobody can tell.
+    assert autofix.history.incidents == [Incident(Happened.DOWN, down_at, down_at + HOUR)]
+
+
+def test_an_outage_is_one_piece_while_a_switch_takes_minutes(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World
+) -> None:
+    gate = SwitchGate()
+    autofix = _autofix(tmp_path, qbit, [RIGA], gate)
+    autofix.turn(False)
+    down_at = world.now
+    world.vpn = replace(world.vpn, up=False)
+    world.run(autofix, 3)
+    asyncio.run(gate.acquire())
+    world.vpn = VpnState(up=False, started_at=world.now)
+    world.run(autofix, 9)
+    asyncio.run(gate.release())
+    world.run(autofix, 3)
+    assert autofix.history.outage == Incident(Happened.DOWN, down_at, down_at + 14 * MINUTE)
+    world.vpn = replace(world.vpn, up=True)
+    world.run(autofix, 2)
+    assert autofix.history.incidents == [Incident(Happened.DOWN, down_at, down_at + 15 * MINUTE)]
+
+
+def test_it_keeps_looking_at_the_vpn_while_a_check_hangs(
+    tmp_path: Path, qbit: FakeQbittorrent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    autofix = AutoFix(replace(_settings(tmp_path, qbit), autofix_check_seconds=0.01), SwitchGate())
+    autofix.turn(True)
+    hanging, let_go, looked = threading.Event(), threading.Event(), threading.Semaphore(0)
+
+    def read_nothing(settings: Settings) -> NoReturn:
+        hanging.set()
+        let_go.wait(5)
+        raise QbittorrentError("nothing to read")
+
+    def look(settings: Settings) -> VpnState:
+        looked.release()
+        return VpnState(up=True, started_at=0)
+
+    async def story() -> bool:
+        running = asyncio.create_task(autofix.run())
+        await asyncio.to_thread(hanging.wait, 5)
+        still_looking = all([await asyncio.to_thread(looked.acquire, timeout=5) for _ in range(5)])
+        let_go.set()
+        running.cancel()
+        return still_looking
+
+    monkeypatch.setattr("app.autofix.read_torrents", read_nothing)
+    monkeypatch.setattr("app.autofix.vpn_state", look)
+    assert asyncio.run(story())
+
+
+def test_a_start_nobody_asked_for_is_kept(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    world.run(autofix, 5)
+    # The whole stack starts again, this app too.
+    world.vpn = VpnState(up=True, started_at=world.now)
+    restarted = [Incident(Happened.RESTARTED, world.now, world.now)]
+    autofix = AutoFix(_settings(tmp_path, qbit), SwitchGate())
+    world.run(autofix, 5)
+    assert autofix.history.incidents == restarted
+    assert AutoFix(_settings(tmp_path, qbit), SwitchGate()).history.incidents == restarted
+
+
+def test_a_start_after_a_failed_switch_is_kept(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    autofix.history.expect_start()
+    world.vpn = VpnState(up=False, started_at=world.now)
+    world.run(autofix, 2)
+    world.vpn = VpnState(up=True, started_at=world.now)
+    restarted = [Incident(Happened.RESTARTED, world.now, world.now)]
+    world.run(autofix, 2)
+    assert autofix.history.incidents == restarted
+
+
+def test_a_look_just_before_the_switch_does_not_make_it_a_restart(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World
+) -> None:
+    gate = SwitchGate()
+    autofix = _autofix(tmp_path, qbit, [RIGA], gate)
+    world.run(autofix, 2)
+    asyncio.run(gate.acquire())
+    autofix.history.expect_start()
+    world.run(autofix, 1)
+    world.vpn = VpnState(up=True, started_at=world.now)
+    asyncio.run(gate.release())
+    world.run(autofix, 2)
+    assert autofix.history.incidents == []
+
+
+def test_a_crash_during_a_fix_is_not_a_restart(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    after_crash: list[AutoFix] = []
+    world.mid_switch = lambda: after_crash.append(AutoFix(_settings(tmp_path, qbit), SwitchGate()))
+    qbit.clog()
+    world.run(autofix, 16)
+    world.run(after_crash[0], 5)
+    assert (world.city, after_crash[0].history.incidents) == (RIGA, [])
+
+
+def test_a_switch_by_autofix_is_not_also_a_restart(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    world.run(autofix, 5)
+    qbit.clog()
+    world.run(autofix, 30)
+    assert world.city == RIGA
+    assert autofix.history.incidents == []
+
+
+def test_going_back_later_is_not_a_restart(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    world.qbit = qbit
+    world.unreachable = {RIGA, AMSTERDAM}
+    qbit.clog()
+    world.run(autofix, 16)
+    world.now += HOUR
+    world.unreachable = set()
+    world.run(autofix, 10)
+    assert (world.city, world.vpn.up) == (AMSTERDAM, True)
+    assert autofix.history.incidents == []
+
+
+def test_a_switch_for_no_reason_goes_in_the_history_only(
+    tmp_path: Path, qbit: FakeQbittorrent, world: World
+) -> None:
+    autofix = _autofix(tmp_path, qbit, [AMSTERDAM])
+    qbit.recover()
+    world.run(autofix, 2)
+    switched_at = world.now
+    for city, connected in [(RIGA, True), (FRANKFURT, False)]:
+        autofix.note_manual_switch(*city, connected=connected)
+        world.run(autofix, 2)
+    assert autofix.history.incidents == [
+        Incident(Happened.SWITCHED, switched_at, switched_at, "Riga"),
+        Incident(Happened.SWITCH_FAILED, switched_at + 2 * MINUTE, switched_at + 2 * MINUTE, "Frankfurt"),
+    ]
+    assert autofix.events == []
+
+
+def test_three_months_are_kept(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [], check_minutes=30)
+    qbit.dht_nodes = 300
+    start = world.now
+    for days_ago in (100, 80, 1, 0):
+        world.now = start - days_ago * 24 * HOUR
+        autofix.note_manual_switch(*RIGA, connected=True)
+        qbit.clog()
+        world.run(autofix, 60, every=30)
+        qbit.recover()
+        world.run(autofix, 30, every=30)
+    kept = [start - days_ago * 24 * HOUR for days_ago in (80, 1, 0)]
+    assert [incident.at for incident in autofix.history.incidents] == kept
+    assert [event.at for event in autofix.events] == [at + 30 * MINUTE for at in kept]
+
+
+def test_a_damaged_history_leaves_autofix_alone(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    autofix.note_manual_switch(*RIGA, connected=True)
+    autofix._settings.history_path.write_text("{ not json", encoding="utf-8")
+    again = AutoFix(_settings(tmp_path, qbit), SwitchGate())
+    assert (again.enabled, again.shortlist, again.history.incidents) == (True, [RIGA], [])
+    world.run(again, 1)
+    assert json.loads(again._settings.history_path.read_text(encoding="utf-8"))["since"] == again.history.since
+
+
+def test_a_history_that_cannot_be_saved_stops_nothing(tmp_path: Path, qbit: FakeQbittorrent, world: World) -> None:
+    _settings(tmp_path, qbit).history_path.mkdir()
+    autofix = _autofix(tmp_path, qbit, [RIGA])
+    qbit.clog()
+    world.run(autofix, 17)
+    assert world.did == ["qbittorrent", RIGA]
+
+
 # --- the page ----------------------------------------------------------
 
 
@@ -654,8 +912,10 @@ def test_a_switch_from_the_page_is_noted(
     tmp_path: Path, qbit: FakeQbittorrent, world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, csrf = _signed_in(_settings(tmp_path, qbit), monkeypatch)
+    after_crash: list[AutoFix] = []
+    world.mid_switch = lambda: after_crash.append(AutoFix(_settings(tmp_path, qbit), SwitchGate()))
     monkeypatch.setattr("app.switcher.read_current", lambda settings: CurrentLocation(*AMSTERDAM))
-    monkeypatch.setattr("app.switcher.apply_location", lambda settings, country, city: None)
+    monkeypatch.setattr("app.switcher.apply_location", world._apply)
     monkeypatch.setattr("app.switcher.fetch_exit_info", lambda settings: ExitStatus(ip="203.0.113.1"))
     autofix = client.app.state.autofix
     autofix.turn(True)
@@ -664,6 +924,9 @@ def test_a_switch_from_the_page_is_noted(
     client.post("/switch", data={"csrf_token": csrf, "country": "Latvia", "city": "Riga"})
     assert [(event.kind, event.city) for event in autofix.events] == [(Kind.MANUAL, RIGA)]
     assert "You switched to Riga" in client.get("/").text
+    for either in (autofix, after_crash[0]):
+        world.run(either, 2)
+        assert either.history.incidents == []
 
 
 def test_the_restart_leaves_the_vpn_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -494,7 +494,8 @@ html:not(.js) :is(#map, #metric),
   white-space: nowrap;
 }
 
-#autofix {
+#autofix,
+#history {
   order: 1;
 }
 #autofix form:first-child {
@@ -543,10 +544,56 @@ html:not(.js) :is(#map, #metric),
   opacity: 0.6;
 }
 
-.history {
+/* One bar per day, up to 90 of them. */
+.bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 28px;
+  margin-top: 14px;
+}
+.bars i {
+  flex: 1;
+  height: 8px;
+  border-radius: 1.5px;
+  background: var(--strong);
+}
+.bars i[data-level="0"] {
+  background: var(--track);
+}
+.bars i[data-level="2"] {
+  height: 18px;
+  background: var(--text);
+}
+.bars i[data-level="3"] {
+  height: 28px;
+  background: var(--warn);
+}
+.key {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.key [data-level]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 1.5px;
+  background: var(--text);
+}
+.key [data-level="3"]::before {
+  background: var(--warn);
+}
+
+.events {
   font-variant-numeric: tabular-nums;
 }
-.history li {
+.events li {
   position: relative;
   display: grid;
   grid-template-columns: 46px 1fr;
@@ -555,15 +602,15 @@ html:not(.js) :is(#map, #metric),
   color: var(--muted);
   font-size: 13px;
 }
-.history li:last-child {
+.events li:last-child {
   padding-bottom: 0;
 }
-.history b {
+.events b {
   color: var(--text);
   font-size: 15px;
   font-weight: 500;
 }
-.history li::before {
+.events li::before {
   content: "";
   position: absolute;
   top: 5px;
@@ -573,14 +620,17 @@ html:not(.js) :is(#map, #metric),
   border-radius: 50%;
   background: var(--strong);
 }
-.history .fixed::before {
+.events .fixed::before {
   background: var(--accent);
 }
-.history .pending::before {
+.events :is(.stuck, .down)::before {
+  background: var(--warn);
+}
+.events .pending::before {
   background: none;
   box-shadow: inset 0 0 0 2px var(--warn);
 }
-.history li:not(:last-child)::after {
+.events li:not(:last-child)::after {
   content: "";
   position: absolute;
   top: 19px;
@@ -597,7 +647,7 @@ summary {
   font-weight: 500;
   cursor: pointer;
 }
-summary + .history {
+summary + .events {
   padding-top: 8px;
 }
 
@@ -1099,11 +1149,23 @@ figcaption svg {
     gap: 12px 16px;
     align-items: start;
   }
+  #history,
   #cities {
     grid-column: 1 / -1;
   }
-  #autofix {
+  #autofix,
+  #history {
     order: 0;
+  }
+  #history {
+    display: grid;
+    grid-template: auto 1fr / 1fr 1fr;
+    gap: 6px 48px;
+    align-items: start;
+    padding: 16px 20px;
+  }
+  #history > :last-child:not(.days) {
+    grid-area: 1 / 2 / span 2;
   }
   h1 {
     font-size: 32px;

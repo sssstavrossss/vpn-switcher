@@ -21,7 +21,7 @@ services:
       - .env
     environment:
       STACK_DIR: /path/to/vpn-stack
-      # Your time zone, for the times in auto-fix's history.
+      # Your time zone, for the times and days in the history.
       TZ: Etc/UTC
       VPN_SERVICE: gluetun
       DEPENDENT_SERVICES: qbittorrent
