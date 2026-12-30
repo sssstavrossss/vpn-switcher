@@ -766,9 +766,14 @@ body:has(#compare:not([hidden])) {
   opacity: 0;
   transition: opacity 0.12s;
 }
-.picked .ring,
-.pin:hover .ring {
+.picked .ring {
   opacity: 1;
+}
+/* A touch screen keeps :hover on the last thing tapped, even after it is closed. */
+@media (hover: hover) {
+  .pin:hover .ring {
+    opacity: 1;
+  }
 }
 .slices path {
   fill: color-mix(in srgb, var(--strong) 78%, var(--bg));
