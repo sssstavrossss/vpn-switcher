@@ -30,7 +30,7 @@
 </tr>
 {% endmacro %}
 {% macro event(line) %}
-<li class="{{ line.outcome }}"><span class="when">{{ line.time }}{% if line.day %}<br>{{ line.day }}{% endif %}</span><span><b>{{ line.what }}</b><br>{{ line.result }}</span></li>
+<li class="{{ line.mark }}"><span class="when">{{ line.at.strftime("%H:%M") }}{% if line.day %}<br>{{ line.day }}{% endif %}</span><span><b>{{ line.what }}</b>{% if line.result %}<br>{{ line.result }}{% endif %}</span></li>
 {% endmacro %}
 {% block body %}
 <header class="top">
@@ -59,7 +59,7 @@
     <p id="exit" class="muted">{{ exit_line or "" }}</p>
   </section>
 
-  <section id="autofix" class="card" data-latest="{{ latest }}">
+  <section id="autofix" class="card">
     <form method="post" action="/autofix">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <h2 id="autofix-name">Auto-fix</h2>
@@ -68,15 +68,6 @@
       {% endif %}
     </form>
     <p id="plan" class="muted">{{ plan if autofix.available else autofix.status }}</p>
-    {% if history %}
-    <ol class="history">{% for line in history[:2] %}{{ event(line) }}{% endfor %}</ol>
-    {% if history[2:] %}
-    <details>
-      <summary>Earlier</summary>
-      <ol class="history">{% for line in history[2:] %}{{ event(line) }}{% endfor %}</ol>
-    </details>
-    {% endif %}
-    {% endif %}
     <form id="picks" method="post" action="/autofix/cities">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       {% for country, city in ticked_elsewhere %}
@@ -128,6 +119,26 @@
     </figcaption>
   </figure>
   {% endif %}
+
+  <section id="history" class="card" aria-labelledby="history-name" data-latest="{{ history.latest }}">
+    <h2 id="history-name">History</h2>
+    <div class="days">
+      <p class="muted">{{ history.summary }}</p>
+      <div class="bars" aria-hidden="true">{% for day in history.days %}<i data-level="{{ day.level.value }}" title="{{ day.date }}: {{ day.what }}"></i>{% endfor %}</div>
+      <p class="key"><span>{{ history.days[0].date }}</span><span data-level="3">Trouble</span><span data-level="2">Switch or restart</span><span>Today</span></p>
+    </div>
+    {% if history.lines %}
+    <div>
+      <ol class="events">{% for line in history.lines[:3] %}{{ event(line) }}{% endfor %}</ol>
+      {% if history.lines[3:] %}
+      <details>
+        <summary>Earlier</summary>
+        <ol class="events">{% for line in history.lines[3:] %}{{ event(line) }}{% endfor %}</ol>
+      </details>
+      {% endif %}
+    </div>
+    {% endif %}
+  </section>
 
   <section id="cities" class="card">
     <h2>{{ heading }}</h2>

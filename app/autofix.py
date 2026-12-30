@@ -30,17 +30,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
-from pathlib import Path
 
 from app.config import Settings
-from app.dockerctl import recreate_dependents, restart_service, vpn_is_healthy
+from app.dockerctl import recreate_dependents, restart_service, vpn_is_healthy, vpn_state
 from app.errors import AppError, LocationError, QbittorrentDownError, QbittorrentError, SwitchBusyError
+from app.history import KEEP_FOR, WORTH_NOTING, Happened, History, Incident
 from app.locations import Location, load_locations, same_place
 from app.qbittorrent import Health, Reading, ask_trackers_again, reached_anyone, read_torrents
+from app.statefile import write_json
 from app.switcher import SwitchGate, apply_location, read_current
 
 log = logging.getLogger(__name__)
@@ -54,7 +54,6 @@ ASK_TRACKERS_EVERY = 10 * 60
 IGNORE_FOR = 6 * 60 * 60
 # This many checks missed in a row means the computer was asleep.
 _ASLEEP_AFTER_CHECKS = 3
-_HISTORY_LENGTH = 50
 
 City = tuple[str, str]
 """Country and city, spelled the way Gluetun spells them."""
@@ -160,6 +159,7 @@ class AutoFix:
         self._gate = gate
         self.shortlist: list[City] = []
         self.events: list[Event] = []
+        self.history = History(settings.history_path, _ASLEEP_AFTER_CHECKS * settings.autofix_check_seconds)
         self._on_since: float | None = None
         # Downloads that found nobody although the tunnel worked, and when.
         self._unshared: dict[str, float] = {}
@@ -218,10 +218,14 @@ class AutoFix:
         """Someone picked a city on the page. Give it the full time to work."""
         if connected:
             self._return_to = None
+        now = time.time()
+        self.history.expect_start()
         if self._clogged_since is not None:
             self._clogged_since = None
             outcome = Outcome.PENDING if connected else Outcome.FAILED
-            self._record(Event(time.time(), Kind.MANUAL, (country, city), outcome=outcome))
+            self._record(Event(now, Kind.MANUAL, (country, city), outcome=outcome))
+        else:
+            self.history.add(Incident(Happened.SWITCHED if connected else Happened.SWITCH_FAILED, now, now, city))
         self._save()
 
     async def run(self) -> None:
@@ -242,10 +246,23 @@ class AutoFix:
             # Peers and trackers need time after a laptop wakes up.
             self._watching_since = None
         try:
+            await self._look_at_vpn(now)
             if self.enabled and self.available and not self._gate.busy:
                 await self._check(now)
         finally:
             self._checked_at = time.time()
+
+    async def _look_at_vpn(self, now: float) -> None:
+        """For the history only, so it also runs while auto-fix is off."""
+        if self._gate.busy:
+            return
+        try:
+            vpn = await asyncio.to_thread(vpn_state, self._settings)
+        except AppError as exc:
+            log.debug("Could not look at the VPN: %s", exc.message)
+            return
+        if not self._gate.busy:
+            self.history.saw_vpn(vpn, now)
 
     async def _check(self, now: float) -> None:
         on_since = self._on_since
@@ -282,6 +299,7 @@ class AutoFix:
             self._save()
 
         if reading.health is Health.HEALTHY:
+            self._note_recovery(self._watching_since, now)
             self._end_clog()
             self._status = _calm_status(reading, unshared)
             self._settle(Outcome.FIXED)
@@ -299,7 +317,7 @@ class AutoFix:
         await self._fix(reading, self._clogged_since, self._watching_since, now)
 
     async def _fix(self, reading: Reading, clogged_since: float, watching_since: float, now: float) -> None:
-        clogged = f"Clogged for {_minutes(now - clogged_since)}."
+        clogged = f"Clogged for {duration(now - clogged_since)}."
         events = self._current_events()
         decision = decide(self._settings, clogged_since, watching_since, events, now)
 
@@ -315,11 +333,11 @@ class AutoFix:
 
         match decision.action:
             case Action.WAIT:
-                self._status = f"{clogged} Next fix in {_minutes(decision.until - now)}."
+                self._status = f"{clogged} Next fix in {duration(decision.until - now)}."
             case Action.PAUSE:
                 self._status = (
                     f"{clogged} It already switched {MAX_SWITCHES} times in the last few hours, "
-                    f"so it waits {_minutes(decision.until - now)} before trying again."
+                    f"so it waits {duration(decision.until - now)} before trying again."
                 )
             case Action.STOP:
                 self._status = (
@@ -328,6 +346,14 @@ class AutoFix:
                 )
             case Action.RESTART | Action.SWITCH:
                 await self._act(decision.action, clogged)
+
+    def _note_recovery(self, watching_since: float, now: float) -> None:
+        """Downloads that got going again before anything was tried."""
+        if self._clogged_since is None or any(event.at >= self._clogged_since for event in self.events):
+            return
+        stuck_since = max(self._clogged_since, watching_since)
+        if now - stuck_since >= WORTH_NOTING:
+            self.history.add(Incident(Happened.STUCK, stuck_since, now))
 
     def _end_clog(self) -> None:
         if self._clogged_since is not None:
@@ -393,7 +419,7 @@ class AutoFix:
         self._return_to = before
         self._save()
         try:
-            await asyncio.to_thread(apply_location, self._settings, *city)
+            await self._move_to(city)
         except AppError as exc:
             log.warning("Auto-fix could not switch to %s: %s", target.label, exc.message)
             if await self._try_return(before):
@@ -405,12 +431,18 @@ class AutoFix:
             self._return_to = None
             self._record(Event(time.time(), Kind.SWITCH, city, before))
 
+    async def _move_to(self, city: City) -> None:
+        try:
+            await asyncio.to_thread(apply_location, self._settings, *city)
+        finally:
+            self.history.expect_start()
+
     async def _retry_return(self, before: City) -> None:
         """The VPN is still down after a failed switch. Nothing works until it is back."""
         down = "The VPN is down after a failed switch."
         wait = self._return_tried_at + self._settings.autofix_recheck_seconds - time.time()
         if wait > 0:
-            self._status = f"{down} It tries {_place(before)} again in {_minutes(wait)}."
+            self._status = f"{down} It tries {_place(before)} again in {duration(wait)}."
             return
         try:
             await self._gate.acquire()
@@ -438,7 +470,7 @@ class AutoFix:
             if recovered:
                 await asyncio.to_thread(recreate_dependents, self._settings)
             else:
-                await asyncio.to_thread(apply_location, self._settings, *before)
+                await self._move_to(before)
         except AppError as exc:
             log.error("Auto-fix could not return to %s: %s", _place(before), exc.message)
             self._return_tried_at = time.time()
@@ -452,7 +484,7 @@ class AutoFix:
 
     def _record(self, event: Event) -> None:
         self._settle(Outcome.NO_HELP)
-        self.events = [*self.events, event][-_HISTORY_LENGTH:]
+        self.events = [*(old for old in self.events if event.at - old.at < KEEP_FOR), event]
         self._status = "Waiting to see if that helped."
         log.info("Auto-fix: %s %s (%s)", event.kind, _place(event.city) if event.city else "", event.outcome)
         self._save()
@@ -498,7 +530,7 @@ class AutoFix:
             "return_to": self._return_to,
             "clogged_since": self._clogged_since,
         }
-        _write_json(self._settings.state_path, state)
+        write_json(self._settings.state_path, state)
 
 
 def _is_one_of(place: Location, cities: list[City]) -> bool:
@@ -522,15 +554,8 @@ def _calm_status(reading: Reading, unshared: frozenset[str]) -> str:
     return "Nothing is downloading."
 
 
-def _minutes(seconds: float) -> str:
+def duration(seconds: float) -> str:
     minutes = max(round(seconds / 60), 0)
     if minutes >= 120:
         return f"{round(minutes / 60)} hours"
     return "less than a minute" if minutes == 0 else f"{minutes} min"
-
-
-def _write_json(path: Path, state: dict) -> None:
-    """Write a temp file and rename it, so a crash cannot leave half a file."""
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)

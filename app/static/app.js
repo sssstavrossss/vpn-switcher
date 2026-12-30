@@ -17,6 +17,7 @@ const SORTS = {
 const element = (id) => document.getElementById(id);
 const banner = element("banner");
 const autofix = element("autofix");
+const past = element("history");
 const compare = element("compare");
 const picks = element("picks");
 const table = document.querySelector("#cities table");
@@ -35,8 +36,6 @@ let switches = 0;
 let edits = 0;
 let unanswered = 0;
 let saving = Promise.resolve();
-// The newest line of the auto-fix history that this page has followed.
-let followed = autofix.dataset.latest;
 
 if (table) {
   setUpList();
@@ -289,6 +288,7 @@ async function switchTo(city) {
       setHere(city);
       showPlace(city.label, city.country);
       showNote(null);
+      loadHistory();
     }
     if (!result.ok) {
       showBanner(result.detail || "The switch failed.", "error");
@@ -399,8 +399,8 @@ async function changeAutofix(url, form) {
   }
 }
 
-// Auto-fix works while the page is just sitting there. A new line in its
-// history can mean a new city, so the page reloads to show both.
+// Things happen while the page is just sitting there. A new line in the
+// history can mean a new city, so that is updated too.
 async function loadAutofix() {
   if (busy || unanswered || document.hidden) {
     return;
@@ -423,15 +423,28 @@ async function loadAutofix() {
       showTick(city);
     }
   }
-  if (state.latest === autofix.dataset.latest || busy) {
+  if (state.latest !== past.dataset.latest && !busy && (await loadStatus())) {
+    await loadHistory();
+  }
+}
+
+// The server writes the history, so new lines come from a fresh copy of the page.
+async function loadHistory() {
+  let fresh;
+  try {
+    const page = await (await fetch("/")).text();
+    fresh = new DOMParser().parseFromString(page, "text/html").getElementById("history");
+  } catch {
+    // The next check sees that it is still behind.
+  }
+  if (!fresh) {
     return;
   }
-  const failed = !banner.hidden && banner.dataset.kind === "error";
-  if (!picked && !failed && !autofix.querySelector("details[open]")) {
-    window.location.reload();
-  } else if (state.latest !== followed && (await loadStatus())) {
-    // A reload would close what is being read, so only the city is updated.
-    followed = state.latest;
+  const open = past.querySelector("details")?.open;
+  past.replaceChildren(...fresh.childNodes);
+  past.dataset.latest = fresh.dataset.latest;
+  if (open && past.querySelector("details")) {
+    past.querySelector("details").open = true;
   }
 }
 

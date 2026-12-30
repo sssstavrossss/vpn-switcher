@@ -85,8 +85,13 @@ class Settings:
 
     @property
     def state_path(self) -> Path:
-        """Where auto-fix keeps its switch, shortlist, and history."""
+        """Where auto-fix keeps its switch, shortlist, and what it tried."""
         return self.stack_dir / self.state_file
+
+    @property
+    def history_path(self) -> Path:
+        """Next to the state file, so a damaged one of the two leaves the other alone."""
+        return self.state_path.with_stem(f"{self.state_path.stem}-history")
 
     @property
     def recreate_services(self) -> tuple[str, ...]:
