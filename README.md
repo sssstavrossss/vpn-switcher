@@ -44,7 +44,7 @@ Without JavaScript the page has no map and no colour settings. Switching and aut
 4. It rewrites two keys in the stack's `.env`, leaving every other line, comment, and the file mode alone. The write is a temp file in the same directory, then an atomic rename.
 5. It runs `docker compose up -d --force-recreate <vpn service> <dependents>` in the stack directory, through the Docker socket.
 6. It waits until Gluetun reports healthy.
-7. It asks a public IP service through Gluetun's HTTP proxy and shows the result. If that lookup fails, the switch still stands; the page says why the lookup failed.
+7. It asks a public IP service through Gluetun's HTTP proxy and shows the result. Such services limit how often one address may ask, and a VPN address is shared with other people. So it asks AirVPN first, and ipinfo.io if AirVPN does not answer. If both fail, the switch still stands; the page says that nothing answered, and the reason is in the container's log.
 
 The page leaves out cities where this Gluetun has no server that still exists. Its list ships with its image, and AirVPN opens cities and replaces servers after that. Picking such a city would leave the VPN down. A newer image can bring them back.
 
@@ -186,7 +186,7 @@ Run a single process. The command in the image does. A second worker would not s
 | `GLUETUN_PROXY_URL` | empty | HTTP proxy on Gluetun, for example `http://host.docker.internal:8888`. The exit-IP check is skipped when this is empty. Also the fallback for the auto-picked city when the control server is not set. |
 | `GLUETUN_CONTROL_URL` | empty | Base URL of Gluetun's control server, for example `http://host.docker.internal:8000`. When no country or city is set, the page reads the connected city from `GET /v1/publicip/ip`. |
 | `GLUETUN_CONTROL_API_KEY` | empty | Sent as `X-API-Key` when the control server requires auth. Leave empty only if that server allows unauthenticated reads on your private network. |
-| `IP_INFO_URL` | `https://ipinfo.io/json` | Address lookup. `http://ip-api.com/json` works too. |
+| `IP_INFO_URL` | `https://airvpn.org/api/whatismyip/,https://ipinfo.io/json` | Address lookup services, comma-separated. The next one is asked when one refuses or does not answer. `http://ip-api.com/json` works too. |
 | `COMPOSE_TIMEOUT_SECONDS` | `180` | Ceiling for `docker compose up`. |
 | `HEALTH_TIMEOUT_SECONDS` | `120` | How long to wait for Gluetun to become healthy. |
 | `HEALTH_POLL_SECONDS` | `2` | Pause between health checks. |
@@ -209,7 +209,7 @@ Run a single process. The command in the image does. A second worker would not s
 
 The heading is the location saved in the stack `.env`, read from the running container (`CONTAINER_COUNTRY_ENV` / `CONTAINER_CITY_ENV`, falling back to the `.env` key names). If the container cannot be read, the page shows the `.env` values and says so. If the container and the file disagree, the container wins and the page says the file is different.
 
-When both the country and the city are empty, Gluetun has picked a server itself. The heading then shows where the tunnel actually is, with the note "Auto-picked", and that city is marked "You're here" if the name matches the list. The preferred source is Gluetun's control server (`GLUETUN_CONTROL_URL`): it already knows the city and uses a full country name. If that URL is unset, or the control server has no city, the page uses the same exit lookup as the line under the heading (`GLUETUN_PROXY_URL` and `IP_INFO_URL`). A 2-letter country code from that lookup (ipinfo.io sends "NL") is matched to AirVPN's country code. If the city cannot be read, the heading says the location is unknown.
+When both the country and the city are empty, Gluetun has picked a server itself. The heading then shows where the tunnel actually is, with the note "Auto-picked", and that city is marked "You're here" if the name matches the list. The preferred source is Gluetun's control server (`GLUETUN_CONTROL_URL`): it already knows the city and uses a full country name. If that URL is unset, or the control server has no city, the page uses the same exit lookup as the line under the heading (`GLUETUN_PROXY_URL` and `IP_INFO_URL`), and prefers an answer that names a city. AirVPN's names only the country. A 2-letter country code from that lookup (ipinfo.io sends "NL") is matched to AirVPN's country code. If the city cannot be read, the heading says the location is unknown.
 
 ## Security
 
