@@ -36,6 +36,9 @@ def test_defaults_and_region_filter(tmp_path: Path) -> None:
     assert parsed_control.gluetun_control_url == "http://gluetun:8000"
     assert parsed_control.gluetun_control_api_key == "secret-key"
 
+    one_service = dict(base, IP_INFO_URL="http://ip-api.com/json")
+    assert Settings.from_env(one_service).ip_info_urls == ("http://ip-api.com/json",)
+
     all_regions = dict(base, LOCATION_REGIONS="")
     assert Settings.from_env(all_regions).regions == frozenset()
 

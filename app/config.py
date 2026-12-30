@@ -23,6 +23,8 @@ from app.auth import is_bcrypt_hash
 # the shape means a typo in configuration cannot smuggle extra flags.
 _SERVICE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 
+_IP_INFO_URLS = ("https://airvpn.org/api/whatismyip/", "https://ipinfo.io/json")
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -55,7 +57,7 @@ class Settings:
     # Empty means "don't ask it". The API key is sent as X-API-Key.
     gluetun_control_url: str = ""
     gluetun_control_api_key: str = ""
-    ip_info_url: str = "https://ipinfo.io/json"
+    ip_info_urls: tuple[str, ...] = _IP_INFO_URLS
     compose_timeout: float = 180.0
     health_timeout: float = 120.0
     health_poll_seconds: float = 2.0
@@ -182,7 +184,7 @@ class Settings:
             gluetun_proxy_url=text("GLUETUN_PROXY_URL"),
             gluetun_control_url=text("GLUETUN_CONTROL_URL"),
             gluetun_control_api_key=text("GLUETUN_CONTROL_API_KEY"),
-            ip_info_url=text("IP_INFO_URL", "https://ipinfo.io/json"),
+            ip_info_urls=tuple(_csv(text("IP_INFO_URL", ",".join(_IP_INFO_URLS)))),
             compose_timeout=_number("COMPOSE_TIMEOUT_SECONDS", text("COMPOSE_TIMEOUT_SECONDS"), 180),
             health_timeout=_number("HEALTH_TIMEOUT_SECONDS", text("HEALTH_TIMEOUT_SECONDS"), 120),
             health_poll_seconds=_number("HEALTH_POLL_SECONDS", text("HEALTH_POLL_SECONDS"), 2),

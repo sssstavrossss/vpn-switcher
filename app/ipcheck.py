@@ -8,11 +8,14 @@ Two sources, in this order:
    (http://host:8000). Recent Gluetun builds require an API key; send it
    as X-API-Key when GLUETUN_CONTROL_API_KEY is set.
 
-2. A public IP service, reached through Gluetun's HTTP proxy
-   (GLUETUN_PROXY_URL, HTTPPROXY=on). The request has to leave via the
-   VPN, otherwise it would report this app's own address. ipinfo.io often
-   returns the country as a 2-letter code ("NL"); the location matcher
-   treats that as a code, not a name.
+2. The services in IP_INFO_URL, in that order, reached through Gluetun's
+   HTTP proxy (GLUETUN_PROXY_URL, HTTPPROXY=on). The request has to leave
+   via the VPN, otherwise it would report this app's own address.
+   Services limit how often one address may ask, and everyone on the same
+   VPN server shares an address, so a service can refuse the first request
+   this app ever makes. AirVPN's own answers its customers, but names only
+   the country. ipinfo.io names the city, with the country as a 2-letter
+   code ("NL"); the location matcher treats that as a code, not a name.
 
 When the stack's country and city are empty, Gluetun picked a server
 itself. The page uses this module to name that server. After an explicit
@@ -22,17 +25,22 @@ on the new location.
 
 from __future__ import annotations
 
+import logging
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import httpx
 
 from app.config import Settings
 
+log = logging.getLogger(__name__)
+
 # ipinfo.io uses "ip" / "city" / "country" (country is often "NL").
 # ip-api.com uses "query" / "city" / "country" / "countryCode".
 # Gluetun's control server uses "public_ip" / "city" / "country"
-# (country is the full name). Read whichever of those keys is present.
+# (country is the full name). AirVPN uses "ip" and puts the country in
+# "geo": {"code": "nl", "name": "Netherlands"}. Read whichever is present.
 _IP_KEYS = ("ip", "query", "ip_addr", "ipAddress", "public_ip")
 _CITY_KEYS = ("city",)
 _REGION_KEYS = ("region", "regionName", "region_name")
@@ -41,6 +49,9 @@ _COUNTRY_CODE_KEYS = ("countryCode", "country_code")
 # One shot. The control server is on the LAN; if it is down, fall through
 # to the proxy instead of waiting out the full IP-check budget.
 _CONTROL_TIMEOUT = 5.0
+
+# Per request, so one silent service leaves time for the next.
+_SERVICE_TIMEOUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -73,7 +84,7 @@ def resolve_exit(settings: Settings, *, timeout: float | None = None) -> ExitSta
     if control is not None and _has_place(control):
         return control
 
-    proxy = fetch_exit_info(settings, timeout=timeout)
+    proxy = fetch_exit_info(settings, timeout=timeout, want_city=True)
     # The control server sometimes returns only the address (older
     # builds). Keep that address when the proxy lookup has none.
     if control is not None and control.ip and not proxy.ip:
@@ -88,28 +99,38 @@ def resolve_exit(settings: Settings, *, timeout: float | None = None) -> ExitSta
     return proxy
 
 
-def fetch_exit_info(settings: Settings, *, timeout: float | None = None) -> ExitStatus:
-    """Try until the budget runs out. The proxy may come up a moment after "healthy"."""
+def fetch_exit_info(settings: Settings, *, timeout: float | None = None, want_city: bool = False) -> ExitStatus:
+    """Ask the services in turn until one answers or the budget runs out.
+
+    The proxy may come up a moment after "healthy", so a service that could
+    not be reached is asked again. One that refused (429, for example) is not.
+    With `want_city`, an answer without a city only counts if no other has one.
+    """
     if not settings.gluetun_proxy_url:
         return ExitStatus(error="Exit IP was not checked because GLUETUN_PROXY_URL is not set.")
-    if not settings.ip_info_url:
+    if not settings.ip_info_urls:
         return ExitStatus(error="Exit IP was not checked because IP_INFO_URL is not set.")
 
     budget = settings.ip_check_timeout if timeout is None else timeout
     deadline = time.monotonic() + budget
-    last_error = "timed out"
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return ExitStatus(error=f"Exit IP check failed: {last_error}")
+    to_ask = deque(settings.ip_info_urls)
+    without_city = None
+    while to_ask and (remaining := deadline - time.monotonic()) > 0:
+        url = to_ask.popleft()
         try:
-            return _fetch_once(settings, min(10.0, remaining))
+            status = _fetch_once(settings, url, min(_SERVICE_TIMEOUT, remaining))
         except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             # The switch has already happened. Any failure here is a warning.
-            last_error = _short(str(exc))
-        if time.monotonic() >= deadline:
-            return ExitStatus(error=f"Exit IP check failed: {last_error}")
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            log.warning("Exit IP check failed: %s", _short(str(exc)))
+            refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error
+            if not refused and without_city is None:
+                to_ask.append(url)
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            continue
+        if status.city or not want_city:
+            return status
+        without_city = status
+    return without_city or ExitStatus(error="No answer from the services that report the exit IP.")
 
 
 def parse_ip_payload(payload: object) -> tuple[str | None, str | None]:
@@ -144,6 +165,10 @@ def parse_exit_payload(payload: object) -> ExitStatus:
         country_code = country_code or country_field.upper()
     elif country_field:
         country = country or country_field
+    geo = payload.get("geo")
+    if isinstance(geo, dict):
+        country = country or _first(geo, ("name",))
+        country_code = country_code or _first(geo, ("code",))
     if country_code:
         country_code = country_code.upper()
 
@@ -183,7 +208,7 @@ def _fetch_control(settings: Settings) -> ExitStatus:
     return ExitStatus(error="Gluetun's control server did not include a location.")
 
 
-def _fetch_once(settings: Settings, timeout: float) -> ExitStatus:
+def _fetch_once(settings: Settings, url: str, timeout: float) -> ExitStatus:
     # trust_env=False: ignore HTTP_PROXY from the environment and use only
     # the proxy this app was configured with.
     with httpx.Client(
@@ -192,7 +217,7 @@ def _fetch_once(settings: Settings, timeout: float) -> ExitStatus:
         follow_redirects=True,
         trust_env=False,
     ) as client:
-        response = client.get(settings.ip_info_url, headers={"Accept": "application/json, text/plain"})
+        response = client.get(url, headers={"Accept": "application/json, text/plain"})
         response.raise_for_status()
         payload: object
         content_type = response.headers.get("content-type", "")

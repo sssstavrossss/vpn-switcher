@@ -10,6 +10,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,7 +18,7 @@ from app.auth import hash_password
 from app.config import Settings
 from app.dockerctl import compose_up_command, docker_subprocess_env, run_command
 from app.errors import BadRequestError, DockerError, SwitchBusyError
-from app.ipcheck import ExitStatus, parse_exit_payload, parse_ip_payload, resolve_exit
+from app.ipcheck import ExitStatus, fetch_exit_info, parse_exit_payload, parse_ip_payload, resolve_exit
 from app.locations import Location
 from app.main import STATIC_DIR, STATIC_URL, create_app
 from app.switcher import CurrentLocation, SwitchGate, choose_display, perform_switch
@@ -219,11 +220,79 @@ def test_proxy_is_used_when_the_control_server_has_no_city(tmp_path: Path, monke
     monkeypatch.setattr("app.ipcheck._fetch_control", lambda s: ExitStatus(ip="203.0.113.1"))
     monkeypatch.setattr(
         "app.ipcheck.fetch_exit_info",
-        lambda s, timeout=None: ExitStatus(ip="203.0.113.2", city="Amsterdam", country_code="NL", label="Amsterdam, NL"),
+        lambda s, **kwargs: ExitStatus(ip="203.0.113.2", city="Amsterdam", country_code="NL", label="Amsterdam, NL"),
     )
     status = resolve_exit(settings)
     assert status.city == "Amsterdam"
     assert status.ip == "203.0.113.2"
+
+
+AIRVPN = "https://airvpn.org/api/whatismyip/"
+IPINFO = "https://ipinfo.io/json"
+AIRVPN_ANSWER = {"ip": "203.0.113.5", "airvpn": True, "geo": {"code": "nl", "name": "Netherlands"}}
+IPINFO_ANSWER = {"ip": "203.0.113.5", "city": "Amsterdam", "country": "NL"}
+
+
+def test_a_refused_exit_lookup_asks_the_next_service_once_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _answer_exit_lookups(monkeypatch, {AIRVPN: 429, IPINFO: IPINFO_ANSWER})
+    status = fetch_exit_info(_settings(tmp_path))
+    assert (status.ip, status.label, status.error) == ("203.0.113.5", "Amsterdam, NL", None)
+    assert asked == [AIRVPN, IPINFO]
+
+
+def test_the_page_never_shows_a_raw_exit_lookup_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _answer_exit_lookups(monkeypatch, {AIRVPN: 403, IPINFO: 429})
+    status = fetch_exit_info(_settings(tmp_path))
+    assert status.error == "No answer from the services that report the exit IP."
+    assert asked == [AIRVPN, IPINFO]
+
+
+def test_an_unreachable_proxy_is_tried_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    down = httpx.ConnectError("the proxy is not up yet")
+    asked = _answer_exit_lookups(monkeypatch, {AIRVPN: [down, AIRVPN_ANSWER], IPINFO: down})
+    monkeypatch.setattr("app.ipcheck.time.sleep", lambda seconds: None)
+    status = fetch_exit_info(_settings(tmp_path))
+    assert (status.ip, status.label) == ("203.0.113.5", "Netherlands")
+    assert asked == [AIRVPN, IPINFO, AIRVPN]
+
+
+@pytest.mark.parametrize(
+    ("ipinfo", "city"),
+    [(IPINFO_ANSWER, "Amsterdam"), (429, None), (httpx.ConnectError("no route"), None)],
+)
+def test_an_auto_picked_server_is_looked_up_by_city(
+    ipinfo: object, city: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _answer_exit_lookups(monkeypatch, {AIRVPN: AIRVPN_ANSWER, IPINFO: ipinfo})
+    status = resolve_exit(_settings(tmp_path))
+    assert (status.ip, status.city, status.country_code) == ("203.0.113.5", city, "NL")
+    assert asked == [AIRVPN, IPINFO]
+
+
+def _answer_exit_lookups(monkeypatch: pytest.MonkeyPatch, answers: dict[str, object]) -> list[str]:
+    """Answer each address with JSON, a status code, an error, or a list of those in turn."""
+    asked: list[str] = []
+    real_client = httpx.Client
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        asked.append(url)
+        reply = answers[url]
+        if isinstance(reply, list):
+            reply = reply.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, int):
+            return httpx.Response(reply)
+        return httpx.Response(200, json=reply)
+
+    monkeypatch.setattr(
+        "app.ipcheck.httpx.Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(answer)),
+    )
+    return asked
 
 
 def test_saved_location_wins_over_the_exit() -> None:
