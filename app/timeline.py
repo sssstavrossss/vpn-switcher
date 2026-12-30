@@ -6,6 +6,7 @@ happened (`AutoFix.history`).
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -55,23 +56,19 @@ def timeline(autofix: AutoFix) -> dict:
     history = autofix.history
     lines = [_tried(event, autofix.enabled) for event in autofix.events]
     lines += [_happened(incident) for incident in history.incidents]
-    if history.outage:
-        lines.append(replace(_happened(history.outage), what="The VPN is down", result="Not back yet."))
     # The files keep an old entry until a new one is added.
     lines = [line for line in lines if line.until.date() > _today() - timedelta(days=DAYS)]
     lines.sort(key=lambda line: line.at, reverse=True)
     lines = [_as_one(list(same)) for _, same in groupby(lines, key=_reads_as)]
+    if history.outage:
+        # On top, so that nothing newer pushes it out of sight.
+        lines.insert(0, replace(_happened(history.outage), what="The VPN is down", result="Not back yet."))
     since = date.fromtimestamp(history.since)
     days = _days(lines, since)
-    return {"lines": lines[:LINES], "days": days, "summary": _summary(days, since), "latest": latest(autofix)}
-
-
-def latest(autofix: AutoFix) -> str:
-    """Changes when the history does, so the page knows to ask for it again."""
-    tried = [f"{event.at}-{event.outcome}" for event in autofix.events[-1:]]
-    happened = [f"{incident.until}" for incident in autofix.history.incidents[-1:]]
-    outage = [f"{autofix.history.outage.at}"] if autofix.history.outage else []
-    return "/".join(tried + happened + outage)
+    # An open page compares this to know that it has to ask for the history again.
+    shown = repr(([(line.at, line.what, line.result) for line in lines], days))
+    latest = hashlib.sha256(shown.encode()).hexdigest()[:16]
+    return {"lines": lines[:LINES], "days": days, "summary": _summary(days, since), "latest": latest}
 
 
 def _tried(event: Event, enabled: bool) -> Line:

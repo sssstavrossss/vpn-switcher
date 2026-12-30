@@ -219,7 +219,6 @@ class AutoFix:
         if connected:
             self._return_to = None
         now = time.time()
-        self.history.expect_start()
         if self._clogged_since is not None:
             self._clogged_since = None
             outcome = Outcome.PENDING if connected else Outcome.FAILED
@@ -230,6 +229,17 @@ class AutoFix:
 
     async def run(self) -> None:
         """Check for as long as the server runs."""
+        await asyncio.gather(self._keep_checking(), self._keep_looking())
+
+    async def _keep_looking(self) -> None:
+        while True:
+            try:
+                await self.look_at_vpn()
+            except Exception:
+                log.exception("Looking at the VPN failed")
+            await asyncio.sleep(self._settings.autofix_check_seconds)
+
+    async def _keep_checking(self) -> None:
         while True:
             try:
                 await self.tick()
@@ -246,23 +256,20 @@ class AutoFix:
             # Peers and trackers need time after a laptop wakes up.
             self._watching_since = None
         try:
-            await self._look_at_vpn(now)
             if self.enabled and self.available and not self._gate.busy:
                 await self._check(now)
         finally:
             self._checked_at = time.time()
 
-    async def _look_at_vpn(self, now: float) -> None:
-        """For the history only, so it also runs while auto-fix is off."""
-        if self._gate.busy:
-            return
+    async def look_at_vpn(self) -> None:
+        """For the history only. It goes on while auto-fix is off, or busy for minutes with a fix."""
+        now = time.time()
         try:
             vpn = await asyncio.to_thread(vpn_state, self._settings)
         except AppError as exc:
             log.debug("Could not look at the VPN: %s", exc.message)
             return
-        if not self._gate.busy:
-            self.history.saw_vpn(vpn, now)
+        self.history.saw_vpn(vpn, now, switching=self._gate.busy)
 
     async def _check(self, now: float) -> None:
         on_since = self._on_since
@@ -418,8 +425,9 @@ class AutoFix:
         # Saved first, so a crash halfway still leads back to a working city.
         self._return_to = before
         self._save()
+        self.history.expect_start()
         try:
-            await self._move_to(city)
+            await asyncio.to_thread(apply_location, self._settings, *city)
         except AppError as exc:
             log.warning("Auto-fix could not switch to %s: %s", target.label, exc.message)
             if await self._try_return(before):
@@ -430,12 +438,6 @@ class AutoFix:
         else:
             self._return_to = None
             self._record(Event(time.time(), Kind.SWITCH, city, before))
-
-    async def _move_to(self, city: City) -> None:
-        try:
-            await asyncio.to_thread(apply_location, self._settings, *city)
-        finally:
-            self.history.expect_start()
 
     async def _retry_return(self, before: City) -> None:
         """The VPN is still down after a failed switch. Nothing works until it is back."""
@@ -470,7 +472,8 @@ class AutoFix:
             if recovered:
                 await asyncio.to_thread(recreate_dependents, self._settings)
             else:
-                await self._move_to(before)
+                self.history.expect_start()
+                await asyncio.to_thread(apply_location, self._settings, *before)
         except AppError as exc:
             log.error("Auto-fix could not return to %s: %s", _place(before), exc.message)
             self._return_tried_at = time.time()

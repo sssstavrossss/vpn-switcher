@@ -39,7 +39,7 @@ from app.errors import AppError, SwitchBusyError
 from app.ipcheck import ExitStatus, fetch_exit_info, resolve_exit
 from app.locations import ROOM_BELOW, Location, LocationCache, same_place
 from app.switcher import DisplayLocation, SwitchGate, SwitchOutcome, choose_display, perform_switch, read_current
-from app.timeline import latest, timeline
+from app.timeline import timeline
 
 # Long enough for one control-server call or a couple of proxy tries.
 # Short enough that a dead proxy does not hold the location list hostage.
@@ -197,6 +197,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             outcome = SwitchOutcome(ok=False, detail=exc.message, status_code=exc.status_code)
             return _switch_response(request, outcome)
         try:
+            request.app.state.autofix.history.expect_start()
             try:
                 outcome = await asyncio.to_thread(
                     perform_switch,
@@ -310,7 +311,7 @@ def _autofix_state(app: FastAPI) -> dict:
         "mood": autofix.mood,
         "plan": _autofix_plan(app),
         "cities": ["|".join(city) for city in autofix.shortlist],
-        "latest": latest(autofix),
+        "latest": timeline(autofix)["latest"],
     }
 
 

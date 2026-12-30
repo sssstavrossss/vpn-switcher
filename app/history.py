@@ -71,12 +71,12 @@ class History:
         self._save()
 
     def expect_start(self) -> None:
-        """This app started the VPN, so its new start time is no news."""
+        """This app is about to start the VPN, so its next start time is no news."""
         self._vpn_started_at = None
         self._save()
 
-    def saw_vpn(self, vpn: VpnState, now: float) -> None:
-        """Compare the VPN with the last look at it."""
+    def saw_vpn(self, vpn: VpnState, now: float, switching: bool = False) -> None:
+        """Compare the VPN with the last look at it. `switching` means this app is starting it."""
         down, self._down = self._down, None
         watched = down is not None and now - down.until <= self._asleep_after
         if watched:
@@ -87,13 +87,15 @@ class History:
         if noted:
             self.add(down)
 
-        if vpn.up:
-            started_before, self._vpn_started_at = self._vpn_started_at, vpn.started_at
-            if started_before not in (None, vpn.started_at) and not noted:
+        known = self._vpn_started_at
+        if switching:
+            self._vpn_started_at = None
+        elif vpn.up or known is None:
+            self._vpn_started_at = vpn.started_at
+            if known not in (None, vpn.started_at) and not noted:
                 self.add(Incident(Happened.RESTARTED, vpn.started_at, vpn.started_at))
-            elif started_before == vpn.started_at and down is None:
-                return
-        self._save()
+        if down or self._down or self._vpn_started_at != known:
+            self._save()
 
     def _load(self) -> None:
         try:
@@ -116,7 +118,11 @@ class History:
             "down": asdict(self._down) if self._down else None,
             "incidents": [asdict(incident) for incident in self.incidents],
         }
-        write_json(self._path, state)
+        try:
+            write_json(self._path, state)
+        except OSError:
+            # Switching and fixing matter more than remembering it.
+            log.exception("Could not save %s", self._path)
 
 
 def _incident(saved: dict) -> Incident:

@@ -37,7 +37,7 @@ def test_quiet_months(autofix: AutoFix) -> None:
     assert history["summary"] == "No trouble in the last 90 days."
     assert [day["level"] for day in history["days"]] == [Level.QUIET] * DAYS
     assert (history["days"][0]["date"], history["days"][-1]["date"]) == ("2 Oct", "30 Dec")
-    assert (history["lines"], history["latest"]) == ([], "")
+    assert history["lines"] == []
 
 
 def test_both_kinds_of_entries_share_one_list(autofix: AutoFix) -> None:
@@ -81,14 +81,20 @@ def test_the_same_thing_on_one_day_is_one_line(autofix: AutoFix) -> None:
     assert history["summary"] == "No trouble in the last 90 days."
 
 
-def test_an_outage_shows_while_it_lasts(autofix: AutoFix) -> None:
-    before = timeline(autofix)["latest"]
+def test_an_outage_is_on_top_while_it_lasts(autofix: AutoFix) -> None:
     for minutes_ago in reversed(range(23)):
         autofix.history.saw_vpn(VpnState(up=False, started_at=0), NOW.timestamp() - minutes_ago * MINUTE)
     history = timeline(autofix)
-    assert [(line.what, line.result) for line in history["lines"]] == [("The VPN is down", "Not back yet.")]
     assert (history["days"][-1]["level"], history["summary"]) == (Level.TROUBLE, "Trouble on 1 day in the last 90 days.")
-    assert history["latest"] != before
+
+    autofix.history.saw_vpn(VpnState(up=False, started_at=0), NOW.timestamp() + MINUTE)
+    assert timeline(autofix)["latest"] == history["latest"]
+    now = NOW.timestamp()
+    autofix.history.add(Incident(Happened.SWITCH_FAILED, now, now, "Riga"))
+    assert [(line.what, line.result) for line in timeline(autofix)["lines"]] == [
+        ("The VPN is down", "Not back yet."),
+        ("You switched to Riga", "It did not connect."),
+    ]
 
 
 def test_a_fix_nobody_watched_says_so(autofix: AutoFix) -> None:
@@ -136,15 +142,19 @@ def test_the_list_stays_short(autofix: AutoFix) -> None:
     assert (len(lines), lines[0].day) == (LINES, "")
 
 
-def test_the_page_reloads_for_either_kind_of_entry(autofix: AutoFix) -> None:
+def test_an_open_page_hears_about_every_change(autofix: AutoFix, monkeypatch: pytest.MonkeyPatch) -> None:
     seen = {timeline(autofix)["latest"]}
     autofix.events = [Event(_at(1), Kind.RESTART)]
+    seen.add(timeline(autofix)["latest"])
+    autofix._on_since = _at(2)
     seen.add(timeline(autofix)["latest"])
     autofix.events = [Event(_at(1), Kind.RESTART, outcome=Outcome.FIXED)]
     seen.add(timeline(autofix)["latest"])
     autofix.history.incidents = [Incident(Happened.STUCK, _at(0), _at(0) + 6 * MINUTE)]
     seen.add(timeline(autofix)["latest"])
-    assert len(seen) == 4
+    monkeypatch.setattr("app.timeline.time.time", (NOW + timedelta(days=1)).timestamp)
+    seen.add(timeline(autofix)["latest"])
+    assert len(seen) == 6
 
 
 def test_the_page_shows_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -100,16 +100,21 @@ def restart_service(settings: Settings, service: str) -> None:
 def resolve_container(settings: Settings, stopped: bool = False) -> str:
     """Container name from VPN_CONTAINER, or the id compose reports for the service.
 
-    Compose leaves out a stopped container unless `stopped` is set.
+    With `stopped`, a stopped container will do when none is running.
     """
     if settings.vpn_container:
         return settings.vpn_container
-    command = compose_base(settings) + ["ps", "-q", *(["--all"] if stopped else []), settings.vpn_service]
-    completed = run_command(command, cwd=settings.stack_dir, timeout=_INSPECT_TIMEOUT)
-    ids = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    ids = _container_ids(settings)
+    if not ids and stopped:
+        ids = _container_ids(settings, "--all")
     if not ids:
         raise DockerError(f"No container found for service {settings.vpn_service!r}.")
     return ids[0]
+
+
+def _container_ids(settings: Settings, *options: str) -> list[str]:
+    command = compose_base(settings) + ["ps", "-q", *options, settings.vpn_service]
+    return run_command(command, cwd=settings.stack_dir, timeout=_INSPECT_TIMEOUT).stdout.split()
 
 
 def inspect_env(container: str) -> dict[str, str]:
